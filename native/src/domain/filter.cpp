@@ -47,16 +47,41 @@ std::string_view trim_ascii(std::string_view text) {
     return text;
 }
 
-std::string ascii_lower(std::string value) {
-    for (char& ch : value) {
-        if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch + ('a' - 'A'));
+bool is_ascii(std::string_view text) noexcept {
+    for (const char ch : text) {
+        if (static_cast<unsigned char>(ch) >= 128) return false;
     }
+    return true;
+}
+
+char ascii_tolower_char(char ch) noexcept {
+    return (ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch + ('a' - 'A')) : ch;
+}
+
+bool ascii_contains_ci(std::string_view haystack, std::string_view needle) noexcept {
+    if (needle.empty()) return true;
+    if (needle.size() > haystack.size()) return false;
+    const char first = ascii_tolower_char(needle.front());
+    const std::size_t limit = haystack.size() - needle.size();
+    for (std::size_t i = 0; i <= limit; ++i) {
+        if (ascii_tolower_char(haystack[i]) != first) continue;
+        std::size_t j = 1;
+        while (j < needle.size() &&
+               ascii_tolower_char(haystack[i + j]) == ascii_tolower_char(needle[j])) {
+            ++j;
+        }
+        if (j == needle.size()) return true;
+    }
+    return false;
+}
+
+std::string ascii_lower(std::string value) {
+    for (char& ch : value) ch = ascii_tolower_char(ch);
     return value;
 }
 
 std::string normalized(const std::string& value) {
-    const bool ascii = std::all_of(value.begin(), value.end(), [](unsigned char ch) { return ch < 128; });
-    if (ascii || !nuski::core::isValidUtf8(value)) return ascii_lower(value);
+    if (is_ascii(value) || !nuski::core::isValidUtf8(value)) return ascii_lower(value);
     return nuski::core::caseFold(nuski::core::normalizeNfkc(value));
 }
 
@@ -167,18 +192,29 @@ bool apply_named_filter(const std::string& key, const std::string& value, Filter
     return apply_daily_filter(key, value, result);
 }
 
+bool field_contains_term(const std::string& field, bool field_ascii,
+                         std::optional<std::string>& normalized_field,
+                         const std::string& term, bool term_ascii) {
+    if (field_ascii && term_ascii) return ascii_contains_ci(field, term);
+    if (!normalized_field) normalized_field = normalized(field);
+    return normalized_field->find(normalized(term)) != std::string::npos;
+}
+
 bool title_matches(const TaskRecord& task, const FilterSpec& spec) {
     if (spec.title_terms.empty() && spec.title_query.empty()) return true;
-    const auto title = normalized(task.title);
-    std::optional<std::string> notes;
+    const bool title_ascii = is_ascii(task.title);
+    const bool body_ascii = is_ascii(task.body);
+    std::optional<std::string> title_norm;
+    std::optional<std::string> notes_norm;
     const auto matches = [&](const std::string& term) {
-        const auto query = normalized(term);
-        if (title.find(query) != std::string::npos) return true;
+        const bool term_ascii = is_ascii(term);
+        if (field_contains_term(task.title, title_ascii, title_norm, term, term_ascii)) return true;
         if (task.body.empty()) return false;
-        if (!notes) notes = normalized(task.body);
-        return notes->find(query) != std::string::npos;
+        return field_contains_term(task.body, body_ascii, notes_norm, term, term_ascii);
     };
-    for (const auto& term : spec.title_terms) if (!matches(term)) return false;
+    for (const auto& term : spec.title_terms) {
+        if (!matches(term)) return false;
+    }
     return !spec.title_terms.empty() || spec.title_query.empty() || matches(spec.title_query);
 }
 

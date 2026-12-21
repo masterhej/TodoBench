@@ -93,6 +93,22 @@ def windows_sources(stage):
         shutil.copy2(copyright_file, stage / (copyright_file.parent.name + '-copyright'))
 
 
+def macos_formula_source(formula, info):
+    result = subprocess.run(['brew', 'cat', formula], capture_output=True, text=True, check=False)
+    if result.returncode == 0 and result.stdout.strip():
+        return result.stdout.strip() + '\n'
+    ruby_path = info.get('ruby_source_path')
+    if info.get('tap') == 'homebrew/core' and ruby_path:
+        head = info.get('tap_git_head') or 'HEAD'
+        raw_url = f'https://raw.githubusercontent.com/Homebrew/homebrew-core/{head}/{ruby_path}'
+        try:
+            with urlopen(raw_url, timeout=60) as source:
+                return source.read().decode('utf-8')
+        except OSError:
+            return None
+    return None
+
+
 def macos_sources(stage):
     dependencies = set(output('brew', 'deps', '--installed', '--union', 'yaml-cpp', 'libarchive').splitlines())
     dependencies.update(('yaml-cpp', 'libarchive'))
@@ -102,7 +118,9 @@ def macos_sources(stage):
         url = info['urls']['stable']
         destination = stage / (formula.replace('/', '-') + '-' + url['url'].rsplit('/', 1)[1])
         records.append(download(url['url'], destination, url['checksum']))
-        (stage / (formula.replace('/', '-') + '.rb')).write_text(output('brew', 'cat', formula) + '\n')
+        formula_source = macos_formula_source(formula, info)
+        if formula_source is not None:
+            (stage / (formula.replace('/', '-') + '.rb')).write_text(formula_source)
         (stage / (formula.replace('/', '-') + '.json')).write_text(json.dumps(info, indent=2) + '\n')
     return records
 

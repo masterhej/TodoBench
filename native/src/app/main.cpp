@@ -131,7 +131,28 @@ gfx::FontFace load_font() {
     throw std::runtime_error("No usable system font found for TodoBench");
 }
 
+void load_fast_fallbacks(gfx::FontCollection& fonts) {
+#ifdef _WIN32
+    const fs::path root = fs::path(env("WINDIR").empty() ? "C:\\Windows" : env("WINDIR")) / "Fonts";
+    const std::array candidates{root / "seguisym.ttf", root / "arial.ttf"};
+#elif defined(__APPLE__)
+    const std::array candidates{fs::path("/System/Library/Fonts/LucidaGrande.ttc"),
+                                fs::path("/System/Library/Fonts/Apple Symbols.ttf"),
+                                fs::path("/System/Library/Fonts/SFNS.ttf"),
+                                fs::path("/System/Library/Fonts/Supplemental/Arial Unicode.ttf")};
+#else
+    const std::array candidates{fs::path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+                                fs::path("/usr/share/fonts/TTF/DejaVuSans.ttf"),
+                                fs::path("/usr/share/fonts/noto/NotoSansSymbols2-Regular.ttf"),
+                                fs::path("/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf")};
+#endif
+    for (const auto& path : candidates) {
+        if (auto face = gfx::FontFace::loadFile(path, 0)) fonts.addFallback(std::move(*face));
+    }
+}
+
 void configure_fonts(ui::UiContext& ctx) {
+    load_fast_fallbacks(ctx.glyphs.fonts);
     ctx.glyphs.fonts.enableSystemFallbacks();
     if (auto mono = load_fast_monospace()) {
         ctx.setMonospaceFont(*mono);

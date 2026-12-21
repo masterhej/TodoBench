@@ -85,7 +85,34 @@ const gfx::FontFace& mono_font() {
     return font;
 }
 
+const std::vector<gfx::FontFace>& fast_fallback_faces() {
+    static const auto faces = [] {
+        std::vector<gfx::FontFace> loaded;
+#ifdef _WIN32
+        const char* windir = std::getenv("WINDIR");
+        const fs::path root = fs::path(windir && *windir ? windir : "C:\\Windows") / "Fonts";
+        const std::array candidates{root / "seguisym.ttf", root / "arial.ttf"};
+#elif defined(__APPLE__)
+        const std::array candidates{fs::path("/System/Library/Fonts/LucidaGrande.ttc"),
+                                    fs::path("/System/Library/Fonts/Apple Symbols.ttf"),
+                                    fs::path("/System/Library/Fonts/SFNS.ttf"),
+                                    fs::path("/System/Library/Fonts/Supplemental/Arial Unicode.ttf")};
+#else
+        const std::array candidates{fs::path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+                                    fs::path("/usr/share/fonts/TTF/DejaVuSans.ttf"),
+                                    fs::path("/usr/share/fonts/noto/NotoSansSymbols2-Regular.ttf"),
+                                    fs::path("/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf")};
+#endif
+        for (const auto& path : candidates) {
+            if (auto face = gfx::FontFace::loadFile(path, 0)) loaded.push_back(std::move(*face));
+        }
+        return loaded;
+    }();
+    return faces;
+}
+
 void configure_fonts(ui::UiContext& context) {
+    for (const auto& face : fast_fallback_faces()) context.glyphs.fonts.addFallback(face);
     context.glyphs.fonts.enableSystemFallbacks();
     context.setMonospaceFont(mono_font());
 }
