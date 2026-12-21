@@ -49,10 +49,11 @@ def launch(helper, bundle, state, directory, arguments, expected):
     started = time.time()
     pid = None
     try:
+        launch_env = {k: v for k, v in os.environ.items() if k != 'TODOBENCH_HEADLESS'}
         with (directory / 'launcher-stderr.txt').open('w') as stderr:
             subprocess.run([str(helper), str(bundle), str(pid_file), '--state-dir', str(state),
                             '--startup-check', str(report), *arguments], stderr=stderr, stdout=stderr,
-                           timeout=20, check=True)
+                           env=launch_env, timeout=20, check=True)
         pid = int(pid_file.read_text())
         deadline = started + 30
         while time.time() < deadline:

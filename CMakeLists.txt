@@ -215,7 +215,8 @@ if(CARGO_EXECUTABLE)
     if(UNIX AND NOT APPLE)
         set_property(TARGET todobench_mdbase_bridge PROPERTY INTERFACE_LINK_LIBRARIES Threads::Threads dl m)
     elseif(APPLE)
-        set_property(TARGET todobench_mdbase_bridge PROPERTY INTERFACE_LINK_LIBRARIES Threads::Threads)
+        set_property(TARGET todobench_mdbase_bridge PROPERTY INTERFACE_LINK_LIBRARIES
+            Threads::Threads "-framework CoreServices")
     elseif(WIN32)
         set_property(TARGET todobench_mdbase_bridge PROPERTY INTERFACE_LINK_LIBRARIES
             advapi32 bcrypt crypt32 ntdll userenv ws2_32)

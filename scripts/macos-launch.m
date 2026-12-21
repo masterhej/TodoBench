@@ -14,6 +14,7 @@ int main(int argc, const char* argv[]) {
         NSMutableArray<NSString*>* arguments = [NSMutableArray array];
         for (int i = 3; i < argc; ++i) [arguments addObject:[NSString stringWithUTF8String:argv[i]]];
         config.arguments = arguments;
+        config.environment = @{@"TODOBENCH_HEADLESS": @"0"};
         __block BOOL finished = NO;
         __block int status = 1;
         NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:argv[1]]];
