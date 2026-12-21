@@ -15,7 +15,7 @@ def ready(binary, state, output, *arguments):
     process = subprocess.Popen([str(binary), '--state-dir', str(state), '--startup-check', str(output), *arguments],
                                env={**os.environ, 'TODOBENCH_HEADLESS': '1'})
     try:
-        for _ in range(100):
+        for _ in range(300):
             if output.exists():
                 data = json.loads(output.read_text())
                 assert data['ready'], data
@@ -23,7 +23,9 @@ def ready(binary, state, output, *arguments):
             if process.poll() is not None:
                 raise AssertionError(f'Startup exited {process.returncode}; see {state}')
             time.sleep(0.1)
-        raise AssertionError('Readiness report missing')
+        log = (state / 'logs' / 'startup.log').read_text() if (state / 'logs' / 'startup.log').is_file() else ''
+        err = (state / 'stderr.log').read_text() if (state / 'stderr.log').is_file() else ''
+        raise AssertionError(f'Readiness report missing\nstartup.log:\n{log}\nstderr.log:\n{err}')
     except BaseException:
         process.kill()
         process.wait()

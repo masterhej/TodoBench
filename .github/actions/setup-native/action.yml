@@ -29,7 +29,21 @@ runs:
     - if: runner.os == 'macOS'
       shell: bash
       run: |
-        brew install ninja yaml-cpp libarchive sevenzip
+        xcode=""
+        for candidate in /Applications/Xcode_26*.app; do
+          [ -d "$candidate" ] && xcode="$candidate"
+        done
+        if [ -n "$xcode" ]; then
+          sudo xcode-select -s "$xcode/Contents/Developer"
+        fi
+        xcodebuild -version
+        echo "MACOSX_DEPLOYMENT_TARGET=$(sw_vers -productVersion | cut -d. -f1).0" >> "$GITHUB_ENV"
+        export HOMEBREW_NO_AUTO_UPDATE=1
+        export HOMEBREW_NO_INSTALL_CLEANUP=1
+        export HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1
+        brew install yaml-cpp libarchive
+        command -v ninja >/dev/null 2>&1 || brew install ninja
+        command -v 7z >/dev/null 2>&1 || command -v 7zz >/dev/null 2>&1 || brew install sevenzip
         echo "CMAKE_PREFIX_PATH=$(brew --prefix libarchive):$(brew --prefix yaml-cpp):$CMAKE_PREFIX_PATH" >> "$GITHUB_ENV"
     - if: runner.os == 'Windows'
       shell: pwsh

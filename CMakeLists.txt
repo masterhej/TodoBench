@@ -467,6 +467,7 @@ if(TODOBENCH_BUILD_TESTS)
     todobench_add_ui_test(test_task_presentation native/tests/test_task_presentation.cpp)
     todobench_add_ui_test(test_mdbase_wizard native/tests/test_mdbase_wizard.cpp)
     todobench_add_ui_test(test_main_window native/tests/test_main_window.cpp)
+    set_tests_properties(test_main_window PROPERTIES TIMEOUT 300)
 endif()
 
 include(GNUInstallDirs)

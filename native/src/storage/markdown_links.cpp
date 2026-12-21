@@ -203,18 +203,30 @@ std::optional<LocalTarget> local_target(const std::string& text, bool wiki) {
     return LocalTarget{path_from_utf8(decoded), false};
 }
 
+std::vector<std::string> split_slash(std::string_view value) {
+    std::vector<std::string> parts;
+    std::size_t start = 0;
+    while (true) {
+        const auto pos = value.find('/', start);
+        if (pos == std::string_view::npos) {
+            parts.emplace_back(value.substr(start));
+            return parts;
+        }
+        parts.emplace_back(value.substr(start, pos - start));
+        start = pos + 1;
+    }
+}
+
 std::string encode_relocated_path(const std::string& relative, const std::string& original) {
     std::vector<std::pair<std::string, std::string>> spellings;
-    for (const auto part : original | std::views::split('/')) {
-        const std::string encoded(part.begin(), part.end());
+    for (const auto& encoded : split_slash(original)) {
         spellings.emplace_back(unescape_path(encoded), encoded);
     }
     std::string result;
     bool first = true;
-    for (const auto part : relative | std::views::split('/')) {
+    for (const auto& name : split_slash(relative)) {
         if (!first) result += '/';
         first = false;
-        const std::string name(part.begin(), part.end());
         const auto found = std::find_if(spellings.begin(), spellings.end(),
                                         [&](const auto& old) { return old.first == name; });
         result += found != spellings.end() ? found->second : Url::percentEncode(name, "-._~");
