@@ -4,79 +4,85 @@
 #include "storage/directory_names.h"
 #include "storage/markdown_links.h"
 #include "storage/recovery_journal.h"
-#include <QTemporaryDir>
-#include <QTest>
-#include "tb_test_assertions.h"
+#include "tb_test.h"
+
+#include <nuski/core/unicode_norm.h>
+
+#include <cstddef>
+#include <filesystem>
 #include <fstream>
+#include <functional>
+#include <iterator>
+#include <map>
+#include <stdexcept>
+#include <string>
+#include <utility>
 
 using namespace todobench;
 namespace fs = std::filesystem;
+
 namespace {
+
 std::string bytes(const fs::path& path) {
     std::ifstream file(path, std::ios::binary);
     return {std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
 }
+
 void write(const fs::path& path, const std::string& value) {
     fs::create_directories(path.parent_path());
     std::ofstream(path, std::ios::binary) << value;
 }
+
 std::map<std::string, std::string> contents(const fs::path& root) {
     std::map<std::string, std::string> result;
     for (fs::recursive_directory_iterator it(root), end; it != end; ++it) {
-        if (it->path() == root / ".todobench" / "recovery") { it.disable_recursion_pending(); continue; }
-        result[it->path().lexically_relative(root).generic_string()] = it->is_directory() ? "directory" : bytes(it->path());
+        if (it->path() == root / ".todobench" / "recovery") {
+            it.disable_recursion_pending();
+            continue;
+        }
+        result[it->path().lexically_relative(root).generic_string()] =
+            it->is_directory() ? "directory" : bytes(it->path());
     }
     return result;
 }
+
+struct FaultHookGuard {
+    FaultHookGuard() = default;
+    ~FaultHookGuard() { CommandTransaction::set_fault_hook({}); }
+    FaultHookGuard(const FaultHookGuard&) = delete;
+    FaultHookGuard& operator=(const FaultHookGuard&) = delete;
+};
+
 struct Fixture {
-    QTemporaryDir temporary;
-    fs::path root{temporary.path().toStdString()};
+    FaultHookGuard fault_guard;
+    tb::test::TempDir temporary;
+    fs::path root{temporary.path()};
     WorkspaceController controller;
     std::string error, project, task;
+
     Fixture() {
         if (!controller.create_workspace(root, "Test", error)) throw std::runtime_error(error);
         project = controller.snapshot().projects.begin()->first;
         if (!controller.create_task(project, "Buy milk", task, error)) throw std::runtime_error(error);
     }
+
     void cycle(const std::function<bool()>& action) {
         const auto before = contents(root);
-        TB_VERIFY2(action(), error.c_str());
+        TB_VERIFY2(action(), error);
         const auto after = contents(root);
         TB_VERIFY(before != after);
         for (int i = 0; i < 2; ++i) {
-            TB_VERIFY2(controller.undo(error), error.c_str());
+            TB_VERIFY2(controller.undo(error), error);
             TB_COMPARE(contents(root), before);
-            TB_VERIFY2(controller.redo(error), error.c_str());
+            TB_VERIFY2(controller.redo(error), error);
             TB_COMPARE(contents(root), after);
         }
     }
 };
-}
-class CommandHistoryTest final : public QObject {
-    Q_OBJECT
-private slots:
-    void cleanup() { CommandTransaction::set_fault_hook({}); }
-    void commandRoundTrips();
-    void bulkCommandsRoundTrip();
-    void conflictReviewRejectsNewDiskEdits();
-    void staleBackgroundSnapshotIsIgnored();
-    void recurringBranchRoundTrips();
-    void trashRestoreAndWorkspaceHistory();
-    void restoreAfterProjectRenameAndCollision();
-    void missingManifestAndOtherBundles();
-    void externalEditsPreventUndo();
-    void failuresRollback();
-    void rollbackEvidenceIsRetained();
-    void autosaveGroupingAndNoOps();
-    void readableNames();
-    void unicodeDirectoriesRoundTrip();
-    void renameLinksAndAttachments();
-    void markdownParserEdges();
-    void moveLinksAndLinkFailure();
-    void fallbackInboxIsRegistered();
-    void historyLimitAndReadonly();
-};
-void CommandHistoryTest::bulkCommandsRoundTrip() {
+
+}  // namespace
+
+TB_TEST(bulkCommandsRoundTrip) {
     Fixture f;
     std::string child;
     TB_VERIFY(f.controller.create_subtask(f.task, "Child", child, f.error));
@@ -87,17 +93,18 @@ void CommandHistoryTest::bulkCommandsRoundTrip() {
     f.cycle([&] { return f.controller.archive_project(f.project, false, f.error); });
 }
 
-void CommandHistoryTest::conflictReviewRejectsNewDiskEdits() {
+TB_TEST(conflictReviewRejectsNewDiskEdits) {
     Fixture f;
     auto local = f.controller.snapshot().tasks.at(f.task);
     const auto reviewed = bytes(local.source_path) + "First external edit\n";
     write(local.source_path, reviewed + "Newer external edit\n");
     local.body = "Local draft";
-    TB_VERIFY(!f.controller.resolve_task_conflict(local, ConflictResolution::UseLocal, {}, f.error, WorkspaceStore::hash_bytes(reviewed)));
+    TB_VERIFY(!f.controller.resolve_task_conflict(local, ConflictResolution::UseLocal, {}, f.error,
+                                                  WorkspaceStore::hash_bytes(reviewed)));
     TB_COMPARE(bytes(local.source_path), reviewed + "Newer external edit\n");
 }
 
-void CommandHistoryTest::staleBackgroundSnapshotIsIgnored() {
+TB_TEST(staleBackgroundSnapshotIsIgnored) {
     Fixture f;
     const auto generation = f.controller.generation();
     auto snapshot = f.controller.snapshot();
@@ -106,7 +113,7 @@ void CommandHistoryTest::staleBackgroundSnapshotIsIgnored() {
     TB_COMPARE(f.controller.snapshot().tasks.at(f.task).status, TaskStatus::Waiting);
 }
 
-void CommandHistoryTest::commandRoundTrips() {
+TB_TEST(commandRoundTrips) {
     Fixture f;
     auto& c = f.controller;
     std::string child, copy, other;
@@ -121,7 +128,8 @@ void CommandHistoryTest::commandRoundTrips() {
     f.cycle([&] { return c.archive_project(other, true, f.error); });
     f.cycle([&] { return c.set_task_status(copy, TaskStatus::Done, f.error); });
 }
-void CommandHistoryTest::recurringBranchRoundTrips() {
+
+TB_TEST(recurringBranchRoundTrips) {
     Fixture f;
     std::string child;
     TB_VERIFY(f.controller.create_subtask(f.task, "Child", child, f.error));
@@ -133,14 +141,15 @@ void CommandHistoryTest::recurringBranchRoundTrips() {
     f.cycle([&] { return f.controller.complete_task(f.task, true, f.error); });
     f.cycle([&] { return f.controller.complete_and_stop_repeating(f.task, true, f.error); });
 }
-void CommandHistoryTest::trashRestoreAndWorkspaceHistory() {
+
+TB_TEST(trashRestoreAndWorkspaceHistory) {
     Fixture f;
     auto removed = f.controller.trash_task(f.task);
     TB_COMPARE(removed.status, TrashStatus::Succeeded);
     f.cycle([&] { return f.controller.restore_trash(removed.id).status == TrashStatus::Succeeded; });
-    TB_VERIFY(f.controller.undo(f.error)); // undo manual Restore
+    TB_VERIFY(f.controller.undo(f.error));  // undo manual Restore
     TB_VERIFY(!f.controller.snapshot().tasks.contains(f.task));
-    TB_VERIFY(f.controller.undo(f.error)); // undo Delete
+    TB_VERIFY(f.controller.undo(f.error));  // undo Delete
     TB_VERIFY(f.controller.snapshot().tasks.contains(f.task));
     TB_VERIFY(f.controller.redo(f.error));
     TB_VERIFY(f.controller.refresh(f.error));
@@ -149,12 +158,13 @@ void CommandHistoryTest::trashRestoreAndWorkspaceHistory() {
     TB_VERIFY(f.controller.can_undo());
     TB_VERIFY(f.controller.open_workspace(f.root / ".", f.error));
     TB_VERIFY(f.controller.can_undo());
-    QTemporaryDir other;
-    TB_VERIFY(f.controller.create_workspace(other.path().toStdString(), "Other", f.error));
+    tb::test::TempDir other;
+    TB_VERIFY(f.controller.create_workspace(other.path(), "Other", f.error));
     TB_VERIFY(!f.controller.can_undo());
     TB_VERIFY(!f.controller.can_redo());
 }
-void CommandHistoryTest::restoreAfterProjectRenameAndCollision() {
+
+TB_TEST(restoreAfterProjectRenameAndCollision) {
     Fixture f;
     const auto removed = f.controller.trash_task(f.task);
     TB_COMPARE(removed.status, TrashStatus::Succeeded);
@@ -166,7 +176,8 @@ void CommandHistoryTest::restoreAfterProjectRenameAndCollision() {
     TB_COMPARE(path.parent_path().filename().string(), std::string("buy-milk-2"));
     TB_COMPARE(f.controller.snapshot().tasks.at(f.task).project_id, f.project);
 }
-void CommandHistoryTest::missingManifestAndOtherBundles() {
+
+TB_TEST(missingManifestAndOtherBundles) {
     Fixture f;
     const auto removed = f.controller.trash_task(f.task);
     std::string second;
@@ -174,7 +185,7 @@ void CommandHistoryTest::missingManifestAndOtherBundles() {
     const auto valid = f.controller.trash_task(second);
     fs::remove(f.root / ".todobench/trash" / removed.id / "manifest.json");
     const auto entries = TrashStore(f.root).list(f.error);
-    TB_COMPARE(entries.size(), size_t(1));
+    TB_COMPARE(entries.size(), std::size_t{1});
     TB_COMPARE(entries.front().id, valid.id);
     TB_VERIFY(!f.error.empty());
     TB_VERIFY(f.controller.undo(f.error));
@@ -184,7 +195,8 @@ void CommandHistoryTest::missingManifestAndOtherBundles() {
     TB_COMPARE(contents(f.root), before);
     TB_COMPARE(f.controller.undo_label(), std::string("Delete task"));
 }
-void CommandHistoryTest::externalEditsPreventUndo() {
+
+TB_TEST(externalEditsPreventUndo) {
     Fixture f;
     TB_VERIFY(f.controller.set_task_status(f.task, TaskStatus::Done, f.error));
     const auto task = f.controller.snapshot().tasks.at(f.task);
@@ -198,9 +210,10 @@ void CommandHistoryTest::externalEditsPreventUndo() {
     write(task.source_path, saved);
     TB_VERIFY(f.controller.undo(f.error));
     write(fs::path(task.source_path).parent_path() / "unexpected", "keep");
-    TB_VERIFY(!f.controller.undo(f.error)); // creation cannot remove an unexpected file
+    TB_VERIFY(!f.controller.undo(f.error));  // creation cannot remove an unexpected file
 }
-void CommandHistoryTest::failuresRollback() {
+
+TB_TEST(failuresRollback) {
     Fixture f;
     const auto before = contents(f.root);
     CommandTransaction::set_fault_hook([](const FileOperation& op, bool rollback) {
@@ -210,12 +223,15 @@ void CommandHistoryTest::failuresRollback() {
     TB_COMPARE(contents(f.root), before);
     TB_COMPARE(f.controller.undo_label(), std::string("Create task"));
     CommandTransaction::set_fault_hook([](const FileOperation& op, bool rollback) {
-        if (!rollback && op.path.filename() == "manifest.json") throw std::runtime_error("injected manifest failure");
+        if (!rollback && op.path.filename() == "manifest.json") {
+            throw std::runtime_error("injected manifest failure");
+        }
     });
     TB_COMPARE(f.controller.trash_task(f.task).status, TrashStatus::Error);
     TB_COMPARE(contents(f.root), before);
 }
-void CommandHistoryTest::rollbackEvidenceIsRetained() {
+
+TB_TEST(rollbackEvidenceIsRetained) {
     Fixture f;
     CommandTransaction::set_fault_hook([](const FileOperation& op, bool rollback) {
         if (rollback || op.kind == FileOperation::Kind::Move) throw std::runtime_error("injected failure");
@@ -226,7 +242,8 @@ void CommandHistoryTest::rollbackEvidenceIsRetained() {
     TB_VERIFY(!RecoveryJournal(f.root).incomplete(f.error).empty());
     TB_VERIFY(fs::exists(f.controller.snapshot().tasks.at(f.task).source_path));
 }
-void CommandHistoryTest::autosaveGroupingAndNoOps() {
+
+TB_TEST(autosaveGroupingAndNoOps) {
     Fixture f;
     auto task = f.controller.snapshot().tasks.at(f.task);
     const auto original = contents(f.root);
@@ -244,27 +261,35 @@ void CommandHistoryTest::autosaveGroupingAndNoOps() {
     TB_COMPARE(f.controller.save_task(task).status, SaveStatus::Saved);
     TB_VERIFY(!f.controller.can_redo());
 }
-void CommandHistoryTest::readableNames() {
+
+TB_TEST(readableNames) {
     Fixture f;
-    TB_COMPARE(fs::path(f.controller.snapshot().projects.at(f.project).source_path).parent_path().filename().string(), std::string("inbox"));
+    TB_COMPARE(fs::path(f.controller.snapshot().projects.at(f.project).source_path).parent_path().filename().string(),
+               std::string("inbox"));
     TB_COMPARE(directory_base("CON", "task"), std::string("task-con"));
     TB_COMPARE(directory_base(" !!! ", "project"), std::string("project"));
     TB_COMPARE(directory_base("Cafe\xcc\x81", "task"), directory_base("Caf\xc3\xa9", "task"));
     TB_VERIFY(directory_base(std::string(200, 'a'), "task").size() <= 80);
-    const auto long_unicode = directory_base(QString(60, QChar(0x754c)).toStdString(), "task");
+    std::string sixty_cjk;
+    sixty_cjk.reserve(60 * 3);
+    for (int i = 0; i < 60; ++i) sixty_cjk += "\xe7\x95\x8c";
+    const auto long_unicode = directory_base(sixty_cjk, "task");
     TB_VERIFY(long_unicode.size() <= 80);
-    TB_COMPARE(QString::fromStdString(long_unicode).toUtf8().toStdString(), long_unicode);
+    TB_VERIFY(!long_unicode.empty());
+    TB_VERIFY(nuski::core::isValidUtf8(long_unicode));
     const auto tasks = fs::path(f.controller.snapshot().tasks.at(f.task).source_path).parent_path().parent_path();
     write(tasks / "BUY-MILK-2", "reserved file");
     std::string id;
     TB_VERIFY(f.controller.create_task(f.project, "BUY MILK", id, f.error));
-    TB_COMPARE(fs::path(f.controller.snapshot().tasks.at(id).source_path).parent_path().filename().string(), std::string("buy-milk-3"));
+    TB_COMPARE(fs::path(f.controller.snapshot().tasks.at(id).source_path).parent_path().filename().string(),
+               std::string("buy-milk-3"));
     auto task = f.controller.snapshot().tasks.at(id);
     task.title = "Buy Milk!";
     TB_COMPARE(f.controller.save_task(task).status, SaveStatus::Saved);
     TB_COMPARE(f.controller.snapshot().tasks.at(id).source_path, task.source_path);
 }
-void CommandHistoryTest::unicodeDirectoriesRoundTrip() {
+
+TB_TEST(unicodeDirectoriesRoundTrip) {
     Fixture f;
     std::string project, task, copy;
     TB_VERIFY(f.controller.create_project("Cafe\xcc\x81", {}, project, f.error));
@@ -273,12 +298,17 @@ void CommandHistoryTest::unicodeDirectoriesRoundTrip() {
     const auto asset = fs::path("assets") / "note-cafe\xcc\x81.txt";
     write(original / asset, "decomposed attachment name");
     f.cycle([&] { return f.controller.duplicate_task(task, copy, f.error); });
-    TB_COMPARE(bytes(fs::path(f.controller.snapshot().tasks.at(copy).source_path).parent_path() / asset), std::string("decomposed attachment name"));
+    TB_COMPARE(bytes(fs::path(f.controller.snapshot().tasks.at(copy).source_path).parent_path() / asset),
+               std::string("decomposed attachment name"));
     f.cycle([&] { return f.controller.rename_project(project, "Αγορές", f.error); });
-    f.cycle([&] { auto changed = f.controller.snapshot().tasks.at(task); changed.title = "買い物"; return f.controller.save_task(changed).status == SaveStatus::Saved; });
+    f.cycle([&] {
+        auto changed = f.controller.snapshot().tasks.at(task);
+        changed.title = "買い物";
+        return f.controller.save_task(changed).status == SaveStatus::Saved;
+    });
 }
 
-void CommandHistoryTest::renameLinksAndAttachments() {
+TB_TEST(renameLinksAndAttachments) {
     Fixture f;
     const auto attached = f.controller.attach_bytes(f.task, "image", ".png");
     TB_VERIFY(attached.success);
@@ -290,9 +320,14 @@ void CommandHistoryTest::renameLinksAndAttachments() {
     auto task = f.controller.snapshot().tasks.at(f.task);
     task.body = "![pic](" + attached.relative_link + ")\n[other](../incoming/task.md)\n";
     TB_COMPARE(f.controller.save_task(task).status, SaveStatus::Saved);
-    f.cycle([&] { auto edit = f.controller.snapshot().tasks.at(f.task); edit.title = "Oat milk"; return f.controller.save_task(edit).status == SaveStatus::Saved; });
+    f.cycle([&] {
+        auto edit = f.controller.snapshot().tasks.at(f.task);
+        edit.title = "Oat milk";
+        return f.controller.save_task(edit).status == SaveStatus::Saved;
+    });
     TB_VERIFY(f.controller.snapshot().tasks.at(incoming).body.find("../oat-milk/task.md#notes") != std::string::npos);
-    TB_VERIFY(fs::exists(fs::path(f.controller.snapshot().tasks.at(f.task).source_path).parent_path() / attached.relative_link));
+    TB_VERIFY(fs::exists(fs::path(f.controller.snapshot().tasks.at(f.task).source_path).parent_path()
+                         / attached.relative_link));
     std::string nested_project, nested_task;
     TB_VERIFY(f.controller.create_project("Nested", f.project, nested_project, f.error));
     TB_VERIFY(f.controller.create_task(nested_project, "Nested task", nested_task, f.error));
@@ -303,7 +338,8 @@ void CommandHistoryTest::renameLinksAndAttachments() {
     TB_VERIFY(fs::exists(nested_path.parent_path() / nested_attachment.relative_link));
     TB_VERIFY(nested_path.generic_string().find("groceries/projects/nested/tasks/nested-task") != std::string::npos);
 }
-void CommandHistoryTest::moveLinksAndLinkFailure() {
+
+TB_TEST(moveLinksAndLinkFailure) {
     Fixture f;
     std::string incoming, project;
     TB_VERIFY(f.controller.create_task(f.project, "Incoming", incoming, f.error));
@@ -315,7 +351,9 @@ void CommandHistoryTest::moveLinksAndLinkFailure() {
     TB_COMPARE(f.controller.save_task(source).status, SaveStatus::Saved);
     const auto before = contents(f.root);
     CommandTransaction::set_fault_hook([](const FileOperation& op, bool rollback) {
-        if (!rollback && op.path.parent_path().filename() == "incoming") throw std::runtime_error("injected link write failure");
+        if (!rollback && op.path.parent_path().filename() == "incoming") {
+            throw std::runtime_error("injected link write failure");
+        }
     });
     source = f.controller.snapshot().tasks.at(f.task);
     source.title = "Renamed";
@@ -326,9 +364,11 @@ void CommandHistoryTest::moveLinksAndLinkFailure() {
     f.cycle([&] { return f.controller.move_task_branch(f.task, project, {}, f.error); });
     const auto moved = f.controller.snapshot().tasks.at(f.task);
     TB_COMPARE(moved.body, std::string("[back](../../../inbox/tasks/incoming/task.md)\n"));
-    TB_COMPARE(f.controller.snapshot().tasks.at(incoming).body, std::string("[target](../../../other/tasks/buy-milk/task.md#here)\n"));
+    TB_COMPARE(f.controller.snapshot().tasks.at(incoming).body,
+               std::string("[target](../../../other/tasks/buy-milk/task.md#here)\n"));
 }
-void CommandHistoryTest::fallbackInboxIsRegistered() {
+
+TB_TEST(fallbackInboxIsRegistered) {
     Fixture f;
     const auto removed = f.controller.trash_task(f.task);
     TB_COMPARE(removed.status, TrashStatus::Succeeded);
@@ -341,8 +381,9 @@ void CommandHistoryTest::fallbackInboxIsRegistered() {
     TB_VERIFY(f.controller.snapshot().diagnostics.empty());
 }
 
-void CommandHistoryTest::markdownParserEdges() {
-    const std::string source = "```md\n[x](old.md)\n```\n~~~\n[x](old.md)\n~~~\n`[x](old.md)`\n    [x](old.md)\n\\[x](old.md)\n";
+TB_TEST(markdownParserEdges) {
+    const std::string source =
+        "```md\n[x](old.md)\n```\n~~~\n[x](old.md)\n~~~\n`[x](old.md)`\n    [x](old.md)\n\\[x](old.md)\n";
     const auto rewrite = [](const std::string& value, bool) { return value == "old.md" ? "new.md" : value; };
     TB_COMPARE(rewrite_link_destinations(source, rewrite), source);
     TB_COMPARE(rewrite_link_destinations("~~~\r\n[x](old.md)\r\n~~~\r\n[x](old.md)", rewrite),
@@ -350,10 +391,14 @@ void CommandHistoryTest::markdownParserEdges() {
     TB_COMPARE(rewrite_link_destinations("[x [nested]](old.md)", rewrite), std::string("[x [nested]](new.md)"));
     TB_COMPARE(rewrite_link_destinations("[x](old.md", rewrite), std::string("[x](old.md"));
     TB_COMPARE(rewrite_link_destinations("[x](<old.md> 'title')\r\n[ref]: old.md \"title\"\n[[old.md|alias]]", rewrite),
-             std::string("[x](<new.md> 'title')\r\n[ref]: new.md \"title\"\n[[new.md|alias]]"));
-    TB_COMPARE(rewrite_link_destinations("[x](a(b).md)", [](const auto& target, bool) { return target == "a(b).md" ? "new.md" : target; }), std::string("[x](new.md)"));
+               std::string("[x](<new.md> 'title')\r\n[ref]: new.md \"title\"\n[[new.md|alias]]"));
+    TB_COMPARE(rewrite_link_destinations(
+                   "[x](a(b).md)",
+                   [](const auto& target, bool) { return target == "a(b).md" ? "new.md" : target; }),
+               std::string("[x](new.md)"));
 }
-void CommandHistoryTest::historyLimitAndReadonly() {
+
+TB_TEST(historyLimitAndReadonly) {
     Fixture f;
     for (int i = 0; i < 105; ++i) TB_VERIFY(f.controller.reorder_task(f.task, i, f.error));
     f.controller.set_read_only(true);
@@ -362,8 +407,11 @@ void CommandHistoryTest::historyLimitAndReadonly() {
     TB_VERIFY(!f.controller.reorder_task(f.task, 999, f.error));
     f.controller.set_read_only(false);
     int count = 0;
-    while (f.controller.can_undo()) { TB_VERIFY2(f.controller.undo(f.error), f.error.c_str()); ++count; }
+    while (f.controller.can_undo()) {
+        TB_VERIFY2(f.controller.undo(f.error), f.error);
+        ++count;
+    }
     TB_COMPARE(count, 100);
 }
-QTEST_GUILESS_MAIN(CommandHistoryTest)
-#include "test_command_history.moc"
+
+TB_TEST_MAIN()

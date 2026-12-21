@@ -1,17 +1,51 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include "domain/filter.h"
+#include "domain/time_types.h"
 #include "storage/sample_workspaces.h"
-#include "storage/workspace_scanner.h"
 #include "storage/settings_codec.h"
 #include "storage/workspace_archive.h"
-#include "domain/filter.h"
-#include <QTest>
-#include <QTemporaryDir>
-#include <QDate>
+#include "storage/workspace_scanner.h"
+#include "tb_test.h"
+
 #include <yaml-cpp/yaml.h>
+
+#include <algorithm>
+#include <cstddef>
+#include <filesystem>
 #include <fstream>
-#include <set>
+#include <iterator>
+#include <string>
+#include <string_view>
+#include <variant>
+
 using namespace todobench;
+
 namespace {
+std::string json_string(const nuski::core::JsonValue::Object& object, const char* key) {
+    const auto it = object.find(key);
+    if (it == object.end()) return {};
+    const auto* text = it->second.getIf<std::string>();
+    return text ? *text : std::string{};
+}
+
+const nuski::core::JsonValue::Array& json_array(const nuski::core::JsonValue::Object& object, const char* key) {
+    static const nuski::core::JsonValue::Array empty;
+    const auto it = object.find(key);
+    if (it == object.end()) return empty;
+    const auto* array = it->second.getIf<nuski::core::JsonValue::Array>();
+    return array ? *array : empty;
+}
+
+int count_occurrences(std::string_view text, std::string_view needle) {
+    int count = 0;
+    std::size_t pos = 0;
+    while ((pos = text.find(needle, pos)) != std::string_view::npos) {
+        ++count;
+        pos += needle.size();
+    }
+    return count;
+}
+
 bool usable_views(const Settings& settings, const WorkspaceSnapshot& snapshot) {
     for (const auto& view : settings.saved_views) {
         const auto filter = compile_filter(view.filter_expression);
@@ -22,27 +56,41 @@ bool usable_views(const Settings& settings, const WorkspaceSnapshot& snapshot) {
         if (!matches) return false;
     }
     if (snapshot.tasks.empty()) return true;
-    const auto& active = settings.open_view_tabs.at(settings.active_view_tab);
+    const auto& active = settings.open_view_tabs.at(static_cast<std::size_t>(settings.active_view_tab));
     const auto selected = snapshot.tasks.find(active.selected_task_id);
     if (selected == snapshot.tasks.end()) return false;
     return matches_filter(selected->second, compile_filter(active.filter_expression).spec, snapshot.projects);
 }
+
+bool task_assets_valid(const TaskRecord& task) {
+    const auto assets = std::filesystem::path(task.source_path).parent_path() / "assets";
+    if (!std::filesystem::exists(assets)) return true;
+    for (const auto& file : std::filesystem::directory_iterator(assets)) {
+        if (task.body.find("assets/" + file.path().filename().string()) == std::string::npos) return false;
+        std::ifstream stream(file.path());
+        const std::string contents{std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>()};
+        if (contents.empty()) return false;
+    }
+    return true;
+}
+
+bool sample_task_valid(const std::string& id, const TaskRecord& task, const WorkspaceSnapshot& snapshot,
+                       CivilDate today) {
+    if (!is_valid_uuid(id) || task.title.empty() || task.body.size() < 30) return false;
+    if (YAML::Load(task.reminders_yaml).size() != 0) return false;
+    if (!task.parent_id.empty() && !snapshot.tasks.contains(task.parent_id)) return false;
+    if (!task_assets_valid(task)) return false;
+    if (YAML::Load(task.recurrence_yaml).IsMap()) {
+        const auto due = CivilDate::parse_iso_date(task.due_yaml);
+        if (!due.valid() || due <= today) return false;
+    }
+    return true;
+}
+
 bool valid_sample_tasks(const WorkspaceSnapshot& snapshot) {
+    const auto today = CivilDate::current_local_date();
     for (const auto& [id, task] : snapshot.tasks) {
-        if (!is_valid_uuid(id) || task.title.empty() || task.body.size() < 30) return false;
-        if (YAML::Load(task.reminders_yaml).size() != 0) return false;
-        if (!task.parent_id.empty() && !snapshot.tasks.contains(task.parent_id)) return false;
-        const auto assets = std::filesystem::path(task.source_path).parent_path() / "assets";
-        if (std::filesystem::exists(assets)) {
-            for (const auto& file : std::filesystem::directory_iterator(assets)) {
-                if (task.body.find("assets/" + file.path().filename().string()) == std::string::npos) return false;
-                std::ifstream stream(file.path());
-                const std::string contents{std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>()};
-                if (contents.empty()) return false;
-            }
-        }
-        if (YAML::Load(task.recurrence_yaml).IsMap()
-            && QDate::fromString(QString::fromStdString(task.due_yaml), Qt::ISODate) <= QDate::currentDate()) return false;
+        if (!sample_task_valid(id, task, snapshot, today)) return false;
     }
     return true;
 }
@@ -54,140 +102,137 @@ bool no_staging_directories(const std::filesystem::path& parent) {
     }
     return true;
 }
-}
-class SampleWorkspacesTest final : public QObject {
-    Q_OBJECT
-private slots:
-    void createsEachWorkflow_data();
-    void createsEachWorkflow();
-    void rejectsNonemptyFolder_data();
-    void rejectsNonemptyFolder();
-    void unknownWorkflowLeavesNoFiles();
-    void advancedSampleRoundTripsArchive();
-    void repeatedSamplesHaveIndependentIds();
-    void createsAtEquivalentEmptyDestinations_data();
-    void createsAtEquivalentEmptyDestinations();
-};
-bool sample_branding_is_valid(const QJsonObject& sample) {
-    if (sample.value("name").toString().contains("CYBER BRAND")) return false;
-    if (sample.value("description").toString().contains("CYBER BRAND")) return false;
-    const auto id = sample.value("id").toString();
-    const auto web = id == "moving" || id == "client" || id == "launch";
+
+bool sample_branding_is_valid(const nuski::core::JsonValue::Object& sample) {
+    if (json_string(sample, "name").find("CYBER BRAND") != std::string::npos) return false;
+    if (json_string(sample, "description").find("CYBER BRAND") != std::string::npos) return false;
+    const auto id = json_string(sample, "id");
+    const bool web = id == "moving" || id == "client" || id == "launch";
     int mentions = 0;
-    for (const auto& value : sample.value("tasks").toArray()) {
-        const auto task = value.toObject();
-        if (task.value("title").toString().contains("CYBER BRAND")) return false;
-        const auto body = task.value("body").toString();
-        if (body.startsWith("# CYBER BRAND")) return false;
-        mentions += body.count("CYBER BRAND");
+    for (const auto& value : json_array(sample, "tasks")) {
+        const auto* task = value.getIf<nuski::core::JsonValue::Object>();
+        if (!task) continue;
+        if (json_string(*task, "title").find("CYBER BRAND") != std::string::npos) return false;
+        const auto body = json_string(*task, "body");
+        if (body.starts_with("# CYBER BRAND")) return false;
+        mentions += count_occurrences(body, "CYBER BRAND");
     }
     return mentions == (web ? 1 : 0);
 }
 
-void SampleWorkspacesTest::createsEachWorkflow_data() {
-    QTest::addColumn<QString>("workflow");
-    QTest::addColumn<int>("count");
-    for (const auto& value : sample_workflows()) {
-        const auto sample = value.toObject();
-        const auto id = sample.value("id").toString();
-        QVERIFY(sample_branding_is_valid(sample));
-        const int count = id == "tutorial" ? 13 : static_cast<int>(sample.value("tasks").toArray().size());
-        QTest::newRow(id.toUtf8().constData()) << id << count;
-    }
-}
-void SampleWorkspacesTest::createsEachWorkflow() {
-    QFETCH(QString, workflow);
-    QFETCH(int, count);
-    QTemporaryDir temporary;
-    const auto root = std::filesystem::path(temporary.path().toStdString()) / "chosen";
-    WorkspaceRecipe recipe{"Practice", workflow.toStdString(), "light", "total_commander"};
+void verify_workflow_creation(const std::string& workflow, std::size_t count) {
+    tb::test::TempDir temporary;
+    TB_VERIFY(temporary.is_valid());
+    const auto root = temporary.path() / "chosen";
+    WorkspaceRecipe recipe{"Practice", workflow, "light", "total_commander"};
     const auto created = create_sample_workspace(root, recipe);
-    qInfo("%s", created.message.c_str());
-    QCOMPARE(created.status, SaveStatus::Saved);
+    TB_COMPARE(created.status, SaveStatus::Saved);
     const auto snapshot = WorkspaceScanner{}.scan(root);
-    QCOMPARE(snapshot.tasks.size(), static_cast<size_t>(count));
-    QVERIFY(snapshot.diagnostics.empty());
-    QVERIFY(valid_sample_tasks(snapshot));
-    const auto settings = std::get<Settings>(load_settings(root / "settings.json"));
-    QCOMPARE(settings.theme, "light");
-    QCOMPARE(settings.keyboard_preset, "total_commander");
-    QVERIFY(usable_views(settings, snapshot));
-}
-void SampleWorkspacesTest::rejectsNonemptyFolder_data() { createsEachWorkflow_data(); }
-void SampleWorkspacesTest::rejectsNonemptyFolder() {
-    QFETCH(QString, workflow);
-    QTemporaryDir temporary;
-    const auto root = std::filesystem::path(temporary.path().toStdString());
-    std::ofstream(root / "keep.txt") << "Keep my existing work";
-    QCOMPARE(create_sample_workspace(root, {"Practice", workflow.toStdString()}).status, SaveStatus::Error);
-    std::ifstream file(root / "keep.txt");
-    const std::string contents{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
-    QCOMPARE(contents, "Keep my existing work");
-    QVERIFY(!std::filesystem::exists(root / "settings.json"));
-}
-void SampleWorkspacesTest::unknownWorkflowLeavesNoFiles() {
-    QTemporaryDir temporary;
-    const auto parent = std::filesystem::path(temporary.path().toStdString());
-    QCOMPARE(create_sample_workspace(parent / "bad", {"Practice", "unknown"}).status, SaveStatus::Error);
-    QVERIFY(std::filesystem::is_empty(parent));
-}
-void SampleWorkspacesTest::advancedSampleRoundTripsArchive() {
-    QTemporaryDir temporary;
-    const auto parent = std::filesystem::path(temporary.path().toStdString());
-    QCOMPARE(create_sample_workspace(parent / "original", {"Practice", "client"}).status, SaveStatus::Saved);
-    QVERIFY(WorkspaceArchive::export_workspace(parent / "original", parent / "backup.7z").success);
-    QVERIFY(WorkspaceArchive::import_workspace(parent / "backup.7z", parent / "restored").success);
-    const auto original = WorkspaceScanner{}.scan(parent / "original");
-    const auto restored = WorkspaceScanner{}.scan(parent / "restored");
-    QCOMPARE(original.tasks.size(), restored.tasks.size());
-    for (const auto& [id, task] : original.tasks) QCOMPARE(restored.tasks.at(id).body, task.body);
-    QVERIFY(restored.diagnostics.empty());
-}
-void SampleWorkspacesTest::repeatedSamplesHaveIndependentIds() {
-    QTemporaryDir temporary;
-    const auto parent = std::filesystem::path(temporary.path().toStdString());
-    QCOMPARE(create_sample_workspace(parent / "one", {"One", "moving"}).status, SaveStatus::Saved);
-    QCOMPARE(create_sample_workspace(parent / "two", {"Two", "moving"}).status, SaveStatus::Saved);
-    const auto one = WorkspaceScanner{}.scan(parent / "one");
-    const auto two = WorkspaceScanner{}.scan(parent / "two");
-    for (const auto& [id, task] : one.tasks) QVERIFY(!two.tasks.contains(id));
+    TB_COMPARE(snapshot.tasks.size(), count);
+    TB_VERIFY(snapshot.diagnostics.empty());
+    TB_VERIFY(valid_sample_tasks(snapshot));
+    const auto loaded = load_settings(root / "settings.json");
+    TB_VERIFY(std::holds_alternative<Settings>(loaded));
+    const auto& settings = std::get<Settings>(loaded);
+    TB_COMPARE(settings.theme, "light");
+    TB_COMPARE(settings.keyboard_preset, "total_commander");
+    TB_VERIFY(usable_views(settings, snapshot));
 }
 
-void SampleWorkspacesTest::createsAtEquivalentEmptyDestinations_data() {
-    QTest::addColumn<QString>("workflow");
-    QTest::addColumn<bool>("existing");
-    QTest::addColumn<QString>("suffix");
-    QTest::addColumn<int>("task_count");
-    for (const auto& workflow : {QString("blank"), QString("simple")}) {
-        const auto count = workflow == "blank" ? 0 : 7;
-        for (const auto existing : {false, true}) {
-            for (const auto& suffix : {QString("/"), QString("/.")}) {
-                const auto name = QString("%1-%2-%3").arg(workflow, existing ? "existing" : "new", suffix == "/" ? "slash" : "dot");
-                QTest::newRow(name.toUtf8().constData()) << workflow << existing << suffix << count;
+void verify_rejects_nonempty(const std::string& workflow) {
+    tb::test::TempDir temporary;
+    TB_VERIFY(temporary.is_valid());
+    const auto root = temporary.path();
+    std::ofstream(root / "keep.txt") << "Keep my existing work";
+    TB_COMPARE(create_sample_workspace(root, {"Practice", workflow}).status, SaveStatus::Error);
+    std::ifstream file(root / "keep.txt");
+    const std::string contents{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+    TB_COMPARE(contents, "Keep my existing work");
+    TB_VERIFY(!std::filesystem::exists(root / "settings.json"));
+}
+
+void verify_equivalent_destination(const std::string& workflow, bool existing, std::string_view suffix,
+                                   std::size_t task_count) {
+    tb::test::TempDir temporary;
+    TB_VERIFY(temporary.is_valid());
+    const auto parent = temporary.path();
+    const auto target = parent / "workspace";
+    if (existing) TB_VERIFY(std::filesystem::create_directory(target));
+    const auto destination = std::filesystem::path(target.string() + std::string(suffix));
+    const auto result = create_sample_workspace(destination, {"Equivalent", workflow});
+    TB_COMPARE(result.status, SaveStatus::Saved);
+    const auto snapshot = WorkspaceScanner{}.scan(target);
+    TB_COMPARE(snapshot.tasks.size(), task_count);
+    TB_VERIFY(snapshot.diagnostics.empty());
+    TB_VERIFY(std::filesystem::exists(target / "settings.json"));
+    TB_VERIFY(no_staging_directories(parent));
+    TB_VERIFY(no_staging_directories(target));
+}
+}  // namespace
+
+TB_TEST(createsEachWorkflow) {
+    TB_VERIFY(!sample_workflows().empty());
+    for (const auto& value : sample_workflows()) {
+        const auto* sample = value.getIf<nuski::core::JsonValue::Object>();
+        TB_VERIFY(sample != nullptr);
+        const auto id = json_string(*sample, "id");
+        TB_VERIFY(sample_branding_is_valid(*sample));
+        const std::size_t count = id == "tutorial" ? 13U : json_array(*sample, "tasks").size();
+        verify_workflow_creation(id, count);
+    }
+}
+
+TB_TEST(rejectsNonemptyFolder) {
+    TB_VERIFY(!sample_workflows().empty());
+    for (const auto& value : sample_workflows()) {
+        const auto* sample = value.getIf<nuski::core::JsonValue::Object>();
+        TB_VERIFY(sample != nullptr);
+        verify_rejects_nonempty(json_string(*sample, "id"));
+    }
+}
+
+TB_TEST(unknownWorkflowLeavesNoFiles) {
+    tb::test::TempDir temporary;
+    TB_VERIFY(temporary.is_valid());
+    const auto parent = temporary.path();
+    TB_COMPARE(create_sample_workspace(parent / "bad", {"Practice", "unknown"}).status, SaveStatus::Error);
+    TB_VERIFY(std::filesystem::is_empty(parent));
+}
+
+TB_TEST(advancedSampleRoundTripsArchive) {
+    tb::test::TempDir temporary;
+    TB_VERIFY(temporary.is_valid());
+    const auto parent = temporary.path();
+    TB_COMPARE(create_sample_workspace(parent / "original", {"Practice", "client"}).status, SaveStatus::Saved);
+    TB_VERIFY(WorkspaceArchive::export_workspace(parent / "original", parent / "backup.7z").success);
+    TB_VERIFY(WorkspaceArchive::import_workspace(parent / "backup.7z", parent / "restored").success);
+    const auto original = WorkspaceScanner{}.scan(parent / "original");
+    const auto restored = WorkspaceScanner{}.scan(parent / "restored");
+    TB_COMPARE(original.tasks.size(), restored.tasks.size());
+    for (const auto& [id, task] : original.tasks) TB_COMPARE(restored.tasks.at(id).body, task.body);
+    TB_VERIFY(restored.diagnostics.empty());
+}
+
+TB_TEST(repeatedSamplesHaveIndependentIds) {
+    tb::test::TempDir temporary;
+    TB_VERIFY(temporary.is_valid());
+    const auto parent = temporary.path();
+    TB_COMPARE(create_sample_workspace(parent / "one", {"One", "moving"}).status, SaveStatus::Saved);
+    TB_COMPARE(create_sample_workspace(parent / "two", {"Two", "moving"}).status, SaveStatus::Saved);
+    const auto one = WorkspaceScanner{}.scan(parent / "one");
+    const auto two = WorkspaceScanner{}.scan(parent / "two");
+    for (const auto& entry : one.tasks) TB_VERIFY(!two.tasks.contains(entry.first));
+}
+
+TB_TEST(createsAtEquivalentEmptyDestinations) {
+    for (const std::string_view workflow : {"blank", "simple"}) {
+        const std::size_t count = workflow == "blank" ? 0U : 7U;
+        for (const bool existing : {false, true}) {
+            for (const std::string_view suffix : {"/", "/."}) {
+                verify_equivalent_destination(std::string(workflow), existing, suffix, count);
             }
         }
     }
 }
 
-void SampleWorkspacesTest::createsAtEquivalentEmptyDestinations() {
-    QFETCH(QString, workflow);
-    QFETCH(bool, existing);
-    QFETCH(QString, suffix);
-    QFETCH(int, task_count);
-    QTemporaryDir temporary;
-    QVERIFY(temporary.isValid());
-    const auto parent = std::filesystem::path(temporary.path().toStdString());
-    const auto target = parent / "workspace";
-    if (existing) QVERIFY(std::filesystem::create_directory(target));
-    const auto destination = std::filesystem::path(target.string() + suffix.toStdString());
-    const auto result = create_sample_workspace(destination, {"Equivalent", workflow.toStdString()});
-    QCOMPARE(result.status, SaveStatus::Saved);
-    const auto snapshot = WorkspaceScanner{}.scan(target);
-    QCOMPARE(snapshot.tasks.size(), static_cast<size_t>(task_count));
-    QVERIFY(snapshot.diagnostics.empty());
-    QVERIFY(std::filesystem::exists(target / "settings.json"));
-    QVERIFY(no_staging_directories(parent));
-    QVERIFY(no_staging_directories(target));
-}
-QTEST_GUILESS_MAIN(SampleWorkspacesTest)
-#include "test_sample_workspaces.moc"
+TB_TEST_MAIN()

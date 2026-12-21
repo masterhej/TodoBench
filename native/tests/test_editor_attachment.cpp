@@ -1,89 +1,64 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include "tb_test.h"
 #include "app/markdown_editor.h"
+#include "app/markdown_visual_view.h"
+#include "app/markdown_history_view.h"
 #include "domain/markdown_validation.h"
 #include "storage/attachment_store.h"
-
-#include <QApplication>
-#include <QPlainTextEdit>
-#include <QTemporaryDir>
-#include <QTabWidget>
-#include <QTest>
-#include <QTextEdit>
-#include <QTextCursor>
-#include <QToolBar>
-
-#include <filesystem>
 #include <fstream>
-
+#include <nuski/agent/test_harness.h>
+#include <nuski/ui/controls.h>
+#include <nuski/ui/text_controls.h>
 using namespace todobench;
+namespace ui = nuski::ui;
+using nuski::agent::AgentHarness;
 
-class EditorAttachmentTest final : public QObject {
-    Q_OBJECT
-private slots:
-    void historyPreservesPendingEdits_data();
-    void historyPreservesPendingEdits();
-    void formattingCannotMutateProtectedNotes_data();
-    void formattingCannotMutateProtectedNotes();
-    void sourceModePreservesUntouchedMarkdown();
-    void sourceEditsAreRetainedWhenSwitchingModes();
-    void sourceFormattingActionsInsertMarkdown();
-    void sourceFormattingWrapsSelection();
-    void attachmentImportUsesSafeRelativeAssetLink();
-    void attachmentRejectsUnsafeExtension();
-    void visualValidationFailsClosedWhenUnsupported();
-    void sourceTypingPreservesInsertedText();
-    void visualTypingPreservesInsertedText();
-    void ordinaryMarkdownEnablesVisualEditing();
-    void markCleanClearsDirtyAfterEdit();
-    void historyTabShowsSnapshotMarkdown();
-    void importBytesWritesSafePngAttachment();
-    void visualChecklistRoundTripsThroughSource();
-    void visualCodeInsertsWithoutSelection();
-    void visualCodeWrapsSelection();
-    void sourceChecklistSurvivesVisualTab();
-    void visualQuoteAndHeadingRoundTrip();
-    void visualBoldInsertsWithoutSelection();
+static nuski::gfx::FontFace load_test_font() {
+    auto font = nuski::gfx::defaultSystemFont();
+    TB_VERIFY(font);
+    return nuski::gfx::FontFace::loadFile(font->path, font->face_index).value();
+}
+
+template <typename T = ui::Widget> T& control(ui::Widget& root, std::string_view id) {
+    auto* result = dynamic_cast<T*>(root.find(id));
+    TB_VERIFY2(result, id);
+    return *result;
+}
+
+namespace {
+struct Notes {
+    AgentHarness host{std::make_unique<MarkdownEditor>(), load_test_font()};
+    MarkdownEditor& editor = dynamic_cast<MarkdownEditor&>(host.root());
+    ui::TextEdit& source = control<ui::TextEdit>(editor, "markdownSource");
+    MarkdownVisualView& visual = control<MarkdownVisualView>(editor, "markdownVisual");
+    explicit Notes(std::string text = "notes", int mode = 0) {
+        editor.set_markdown(text);
+        editor.set_active_tab(mode);
+        TB_VERIFY(host.settle());
+        TB_COMPARE(editor.active_tab(), mode);
+    }
+    void type(std::string text) {
+        auto end = editor.markdown().size();
+        if (editor.active_tab() == 1) {
+            source.select(end, end);
+            host.context().focus(&source);
+        } else
+            visual.focus_block_for_offset(end, end, end);
+        TB_VERIFY(editor.has_note_focus());
+        for (char ch : text)
+            TB_VERIFY(host.context().dispatch(
+                editor, nuski::window::InputEvent{nuski::window::TextInputEvent{std::string(1, ch)}}));
+    }
+    void round_trip(std::string_view needle) {
+        auto result = editor.markdown();
+        TB_VERIFY2(result.find(needle) != std::string::npos, needle);
+        editor.set_active_tab(1);
+        TB_COMPARE(source.text(), result);
+        editor.set_active_tab(0);
+        TB_COMPARE(editor.markdown(), result);
+    }
 };
-
-void EditorAttachmentTest::historyPreservesPendingEdits_data() {
-    QTest::addColumn<int>("mode");
-    QTest::newRow("visual") << 0;
-    QTest::newRow("source") << 1;
-}
-
-void EditorAttachmentTest::historyPreservesPendingEdits() {
-    QFETCH(int, mode);
-    MarkdownEditor editor;
-    editor.set_markdown("original");
-    auto* tabs = editor.findChild<QTabWidget*>();
-    tabs->setCurrentIndex(mode);
-    if (mode == 0) editor.findChild<QTextEdit*>()->setPlainText("pending edits");
-    else editor.findChild<QPlainTextEdit*>()->setPlainText("pending edits");
-    const auto pending = editor.markdown();
-    tabs->setCurrentIndex(2);
-    QCOMPARE(editor.markdown(), pending);
-    tabs->setCurrentIndex(0);
-    QCOMPARE(editor.markdown(), pending);
-    tabs->setCurrentIndex(1);
-    QCOMPARE(editor.markdown(), pending);
-    QVERIFY(editor.is_dirty());
-}
-
-void EditorAttachmentTest::formattingCannotMutateProtectedNotes_data() {
-    QTest::addColumn<int>("mode");
-    QTest::addColumn<bool>("editable");
-    QTest::newRow("readonly-visual") << 0 << false;
-    QTest::newRow("readonly-source") << 1 << false;
-    QTest::newRow("history") << 2 << true;
-}
-
-void EditorAttachmentTest::formattingCannotMutateProtectedNotes() {
-    QFETCH(int, mode);
-    QFETCH(bool, editable);
-    MarkdownEditor editor;
-    editor.set_markdown("original");
-    editor.findChild<QTabWidget*>()->setCurrentIndex(mode);
-    editor.set_editable(editable);
+void format_all(MarkdownEditor& editor) {
     editor.insert_heading(2);
     editor.insert_bold();
     editor.insert_italic();
@@ -96,88 +71,64 @@ void EditorAttachmentTest::formattingCannotMutateProtectedNotes() {
     editor.insert_link();
     editor.insert_image();
     editor.insert_table();
-    QCOMPARE(editor.markdown(), std::string("original"));
-    QVERIFY(!editor.is_dirty());
-    QVERIFY(!editor.findChild<QToolBar*>()->isEnabled());
 }
-
-void EditorAttachmentTest::sourceModePreservesUntouchedMarkdown() {
-    MarkdownEditor editor;
-    const std::string markdown = "# Heading\n\nUnknown   spacing\n- [ ] item\n";
-    editor.set_markdown(markdown);
-    auto* tabs = editor.findChild<QTabWidget*>();
-    QVERIFY(tabs != nullptr);
-    QCOMPARE(editor.markdown(), markdown);
-    tabs->setCurrentIndex(1);
-    QCOMPARE(editor.markdown(), markdown);
-    QVERIFY(!editor.is_dirty());
+} // namespace
+TB_TEST(historyPreservesPendingEdits) {
+    for (int mode : {0, 1}) {
+        Notes n("original", mode);
+        n.type(" pending edits");
+        for (int tab : {2, 0, 1}) {
+            n.editor.set_active_tab(tab);
+            TB_COMPARE(n.editor.markdown(), "original pending edits");
+        }
+        TB_VERIFY(n.editor.is_dirty());
+    }
 }
-
-void EditorAttachmentTest::sourceEditsAreRetainedWhenSwitchingModes() {
-    MarkdownEditor editor;
-    editor.set_markdown("plain text");
-    auto* tabs = editor.findChild<QTabWidget*>();
-    auto* source = editor.findChild<QPlainTextEdit*>();
-    QVERIFY(tabs != nullptr);
-    QVERIFY(source != nullptr);
-    tabs->setCurrentIndex(1);
-    source->setPlainText("**edited**");
-    QCOMPARE(editor.markdown(), std::string("**edited**"));
-    tabs->setCurrentIndex(0);
-    tabs->setCurrentIndex(1);
-    QCOMPARE(editor.markdown(), std::string("**edited**"));
-    QVERIFY(editor.is_dirty());
+TB_TEST(formattingCannotMutateProtectedNotes) {
+    for (int mode : {0, 1, 2}) {
+        Notes n("original", mode);
+        n.editor.set_editable(mode == 2);
+        format_all(n.editor);
+        TB_COMPARE(n.editor.markdown(), "original");
+        TB_VERIFY(!n.editor.is_dirty());
+        TB_VERIFY(!control(n.editor, "markdownFormatting").states.enabled);
+    }
 }
-
-void EditorAttachmentTest::sourceFormattingActionsInsertMarkdown() {
-    MarkdownEditor editor;
-    editor.set_markdown("");
-    auto* tabs = editor.findChild<QTabWidget*>();
-    auto* source = editor.findChild<QPlainTextEdit*>();
-    QVERIFY(tabs != nullptr);
-    QVERIFY(source != nullptr);
-    tabs->setCurrentIndex(1);
-
-    editor.insert_heading(2);
-    editor.insert_bold();
-    editor.insert_italic();
-    editor.insert_strikethrough();
-    editor.insert_bullets();
-    editor.insert_numbered();
-    editor.insert_checklist();
-    editor.insert_quote();
-    editor.insert_code();
-    editor.insert_link();
-    editor.insert_image();
-    editor.insert_table();
-
-    const auto markdown = source->toPlainText().toStdString();
-    const auto has_formatting = markdown.find("## ") != std::string::npos && markdown.find("**") != std::string::npos
-        && markdown.find("~~") != std::string::npos && markdown.find("1. ") != std::string::npos
-        && markdown.find("- [ ] ") != std::string::npos && markdown.find("> ") != std::string::npos
-        && markdown.find("```") != std::string::npos && markdown.find("](url)") != std::string::npos
-        && markdown.find("![](assets/image.png)") != std::string::npos && markdown.find("| Column |") != std::string::npos;
-    QVERIFY(has_formatting);
-    QVERIFY(editor.is_dirty());
+TB_TEST(sourceModePreservesUntouchedMarkdown) {
+    const std::string text = "# Heading\n\nUnknown   spacing\n- [ ] item\n";
+    Notes n(text);
+    TB_COMPARE(n.editor.markdown(), text);
+    n.editor.set_active_tab(1);
+    TB_COMPARE(n.editor.markdown(), text);
+    TB_VERIFY(!n.editor.is_dirty());
 }
-
-void EditorAttachmentTest::sourceFormattingWrapsSelection() {
-    MarkdownEditor editor;
-    editor.set_markdown("important");
-    auto* tabs = editor.findChild<QTabWidget*>();
-    auto* source = editor.findChild<QPlainTextEdit*>();
-    QVERIFY(tabs != nullptr);
-    QVERIFY(source != nullptr);
-    tabs->setCurrentIndex(1);
-    source->selectAll();
-    editor.insert_bold();
-    QCOMPARE(source->toPlainText(), QString("**important**"));
+TB_TEST(sourceEditsAreRetainedWhenSwitchingModes) {
+    Notes n("plain text", 1);
+    n.source.setText("**edited**");
+    TB_COMPARE(n.editor.markdown(), "**edited**");
+    n.editor.set_active_tab(0);
+    n.editor.set_active_tab(1);
+    TB_COMPARE(n.editor.markdown(), "**edited**");
+    TB_VERIFY(n.editor.is_dirty());
 }
-
-void EditorAttachmentTest::attachmentImportUsesSafeRelativeAssetLink() {
-    QTemporaryDir temporary;
-    QVERIFY(temporary.isValid());
-    const auto root = std::filesystem::path(temporary.path().toStdString());
+TB_TEST(sourceFormattingActionsInsertMarkdown) {
+    Notes n("", 1);
+    format_all(n.editor);
+    for (auto token :
+         {"## ", "**", "~~", "1. ", "- [ ] ", "> ", "```", "](url)", "![](assets/image.png)", "| Column |"})
+        TB_VERIFY2(n.source.text().find(token) != std::string::npos, token);
+    TB_VERIFY(n.editor.is_dirty());
+}
+TB_TEST(sourceFormattingWrapsSelection) {
+    Notes n("important", 1);
+    n.source.select(0, n.source.text().size());
+    n.editor.insert_bold();
+    TB_COMPARE(n.source.text(), "**important**");
+}
+TB_TEST(attachmentImportUsesSafeRelativeAssetLink) {
+    tb::test::TempDir temporary;
+    TB_VERIFY(temporary.is_valid());
+    const auto root = temporary.path();
     const auto source = root / "source image.png";
     {
         std::ofstream output(source, std::ios::binary);
@@ -185,203 +136,146 @@ void EditorAttachmentTest::attachmentImportUsesSafeRelativeAssetLink() {
     }
 
     const auto result = AttachmentStore::import_file(root / "task", source);
-    QVERIFY(result.success);
-    QVERIFY(result.relative_link.starts_with("assets/"));
-    QVERIFY(result.relative_link.find('/') == result.relative_link.rfind('/'));
-    QVERIFY(std::filesystem::is_regular_file(result.stored_path));
-    QCOMPARE(std::filesystem::file_size(result.stored_path), static_cast<std::uintmax_t>(16));
+    TB_VERIFY(result.success);
+    TB_VERIFY(result.relative_link.starts_with("assets/"));
+    TB_VERIFY(result.relative_link.find('/') == result.relative_link.rfind('/'));
+    TB_VERIFY(std::filesystem::is_regular_file(result.stored_path));
+    TB_COMPARE(std::filesystem::file_size(result.stored_path), static_cast<std::uintmax_t>(16));
 }
 
-void EditorAttachmentTest::attachmentRejectsUnsafeExtension() {
-    QTemporaryDir temporary;
-    QVERIFY(temporary.isValid());
-    const auto root = std::filesystem::path(temporary.path().toStdString());
+TB_TEST(attachmentRejectsUnsafeExtension) {
+    tb::test::TempDir temporary;
+    TB_VERIFY(temporary.is_valid());
+    const auto root = temporary.path();
     const auto source = root / "payload.bad extension";
     std::ofstream(source) << "data";
 
     const auto result = AttachmentStore::import_file(root / "task", source);
-    QVERIFY(!result.success);
-    QVERIFY(QString::fromStdString(result.error).contains("unsafe"));
+    TB_VERIFY(!result.success);
+    TB_VERIFY(result.error.find("unsafe") != std::string::npos);
 }
 
-void EditorAttachmentTest::sourceTypingPreservesInsertedText() {
+TB_TEST(visualValidationFailsClosedWhenUnsupported) {
+    const std::string html = "<script>alert(1)</script>\n";
+    auto validation = validate_markdown_for_visual(html);
+    TB_VERIFY(!validation.supported);
+    TB_VERIFY(!validation.message.empty());
     MarkdownEditor editor;
-    editor.set_markdown("start");
-    auto* tabs = editor.findChild<QTabWidget*>();
-    auto* source = editor.findChild<QPlainTextEdit*>();
-    QVERIFY(tabs != nullptr);
-    QVERIFY(source != nullptr);
-    tabs->setCurrentIndex(1);
-    source->setFocus();
-    source->moveCursor(QTextCursor::End);
-    QTest::keyClicks(source, " typed text");
-    QCOMPARE(source->toPlainText(), QString("start typed text"));
-    QCOMPARE(editor.markdown(), std::string("start typed text"));
+    editor.set_markdown(html);
+    TB_VERIFY(!editor.visual_supported());
 }
-
-void EditorAttachmentTest::visualTypingPreservesInsertedText() {
-    MarkdownEditor editor;
-    editor.set_markdown("start");
-    auto* tabs = editor.findChild<QTabWidget*>();
-    auto* visual = editor.findChild<QTextEdit*>();
-    QVERIFY(tabs != nullptr);
-    QVERIFY(visual != nullptr);
-    QVERIFY(editor.visual_supported());
-    tabs->setCurrentIndex(0);
-    visual->setFocus();
-    visual->moveCursor(QTextCursor::End);
-    QTest::keyClicks(visual, " typed text");
-    QVERIFY(visual->toPlainText().contains("typed text"));
-    QVERIFY(editor.markdown().find("typed text") != std::string::npos);
+TB_TEST(sourceTypingPreservesInsertedText) {
+    Notes n("start", 1);
+    n.type(" typed text");
+    TB_COMPARE(n.source.text(), "start typed text");
+    TB_COMPARE(n.editor.markdown(), n.source.text());
 }
-
-void EditorAttachmentTest::visualValidationFailsClosedWhenUnsupported() {
-    const auto validation = validate_markdown_for_visual("<script>alert(1)</script>\n");
-    QVERIFY(!validation.supported);
-    QVERIFY(!validation.message.empty());
-    MarkdownEditor editor;
-    editor.set_markdown("<script>alert(1)</script>\n");
-    QVERIFY(!editor.visual_supported());
+TB_TEST(visualTypingPreservesInsertedText) {
+    Notes n("start");
+    n.type(" typed text");
+    TB_COMPARE(n.visual.effective_markdown(), "start typed text");
+    TB_COMPARE(n.editor.markdown(), "start typed text");
 }
-
-namespace {
-bool ordinary_markdown_enables_visual_editing() {
-    if (!validate_markdown_for_visual("ordinary notes").supported) return false;
-    MarkdownEditor editor;
-    editor.set_markdown("ordinary notes");
-    auto* visual = editor.findChild<QTextEdit*>();
-    return editor.visual_supported() && visual != nullptr && !visual->isReadOnly();
+TB_TEST(ordinaryMarkdownEnablesVisualEditing) {
+    TB_VERIFY(validate_markdown_for_visual("ordinary notes").supported);
+    Notes n("ordinary notes");
+    TB_VERIFY(n.editor.visual_supported());
+    TB_VERIFY(n.visual.editable());
 }
-
-bool mark_clean_clears_dirty_after_source_edit() {
-    MarkdownEditor editor;
-    editor.set_markdown("start");
-    auto* tabs = editor.findChild<QTabWidget*>();
-    auto* source = editor.findChild<QPlainTextEdit*>();
-    if (tabs == nullptr || source == nullptr) return false;
-    tabs->setCurrentIndex(1);
-    source->setPlainText("start typed");
-    if (!editor.is_dirty() || editor.markdown() != "start typed") return false;
-    editor.mark_clean();
-    return !editor.is_dirty() && editor.markdown() == "start typed";
+TB_TEST(markCleanClearsDirtyAfterEdit) {
+    Notes n("start", 1);
+    n.source.setText("start typed");
+    TB_VERIFY(n.editor.is_dirty());
+    n.editor.mark_clean();
+    TB_VERIFY(!n.editor.is_dirty());
+    TB_COMPARE(n.editor.markdown(), "start typed");
 }
-}  // namespace
-
-void EditorAttachmentTest::ordinaryMarkdownEnablesVisualEditing() {
-    QVERIFY(ordinary_markdown_enables_visual_editing());
+TB_TEST(historyTabShowsSnapshotMarkdown) {
+    Notes n;
+    n.editor.set_history(
+        {{"completion-1", "unused.md", "completion-1", "---\ntitle: Old\n---\n\nPrior notes\n"}});
+    n.editor.set_active_tab(2);
+    auto& history = control<MarkdownHistoryView>(n.editor, "markdownHistory");
+    TB_COMPARE(history.entry_count(), 1u);
+    history.set_show_diff(false);
+    history.set_find_query("Prior notes");
+    TB_COMPARE(history.find_match_count(), 1u);
 }
-
-void EditorAttachmentTest::markCleanClearsDirtyAfterEdit() {
-    QVERIFY(mark_clean_clears_dirty_after_source_edit());
+TB_TEST(importBytesWritesSafePngAttachment) {
+    tb::test::TempDir temp;
+    auto result = AttachmentStore::import_bytes(temp.path() / "task", std::string(16, 'P'), ".png");
+    TB_VERIFY(result.success);
+    TB_VERIFY(result.relative_link.starts_with("assets/") && result.relative_link.ends_with(".png"));
+    TB_VERIFY(std::filesystem::is_regular_file(result.stored_path));
 }
-
-namespace {
-bool history_tab_shows_snapshot_markdown() {
-    MarkdownEditor editor;
-    editor.set_history({{"completion-1", "unused.md", "completion-1", "---\ntitle: Old\n---\n\nPrior notes\n"}});
-    auto* tabs = editor.findChild<QTabWidget*>();
-    if (tabs == nullptr || tabs->count() < 3) return false;
-    tabs->setCurrentIndex(2);
-    auto views = editor.findChildren<QPlainTextEdit*>();
-    for (auto* view : views) {
-        if (view->isReadOnly() && view->toPlainText().contains("Prior notes")) return true;
-    }
-    return false;
+TB_TEST(visualChecklistRoundTripsThroughSource) {
+    Notes n;
+    n.editor.insert_checklist();
+    n.round_trip("- [ ]");
 }
-
-bool import_bytes_writes_png_attachment(const std::filesystem::path& root) {
-    const auto result = AttachmentStore::import_bytes(root / "task", std::string(16, 'P'), ".png");
-    return result.success && result.relative_link.find(".png") != std::string::npos
-        && std::filesystem::is_regular_file(result.stored_path);
+TB_TEST(visualCodeInsertsWithoutSelection) {
+    Notes n;
+    n.editor.insert_code();
+    n.round_trip("```");
 }
-}  // namespace
-
-void EditorAttachmentTest::historyTabShowsSnapshotMarkdown() {
-    QVERIFY(history_tab_shows_snapshot_markdown());
+TB_TEST(visualCodeWrapsSelection) {
+    Notes n("fn");
+    n.visual.focus_block_for_offset(0, 0, 2);
+    n.editor.insert_code();
+    n.round_trip("`fn`");
 }
-
-void EditorAttachmentTest::importBytesWritesSafePngAttachment() {
-    QTemporaryDir temporary;
-    QVERIFY(temporary.isValid());
-    QVERIFY(import_bytes_writes_png_attachment(std::filesystem::path(temporary.path().toStdString())));
+TB_TEST(sourceChecklistSurvivesVisualTab) {
+    Notes n("notes", 1);
+    n.editor.insert_checklist();
+    n.round_trip("- [ ]");
 }
-
-namespace {
-MarkdownEditor* visual_ready(MarkdownEditor& editor, const char* markdown) {
-    editor.set_markdown(markdown);
-    auto* tabs = editor.findChild<QTabWidget*>();
-    auto* visual = editor.findChild<QTextEdit*>();
-    if (tabs == nullptr || visual == nullptr || !editor.visual_supported()) return nullptr;
-    tabs->setCurrentIndex(0);
-    visual->moveCursor(QTextCursor::End);
-    return &editor;
+TB_TEST(visualQuoteAndHeadingRoundTrip) {
+    Notes n;
+    n.editor.insert_quote();
+    n.round_trip("> ");
+    n.editor.set_markdown("Section");
+    n.editor.insert_heading(2);
+    n.round_trip("## ");
 }
-
-bool markdown_has(const MarkdownEditor& editor, const char* needle) {
-    return editor.markdown().find(needle) != std::string::npos;
+TB_TEST(visualBoldInsertsWithoutSelection) {
+    Notes n("");
+    n.editor.insert_bold();
+    n.round_trip("**");
 }
-
-bool survives_source_tab(MarkdownEditor& editor, const char* needle) {
-    auto* tabs = editor.findChild<QTabWidget*>();
-    if (tabs == nullptr || !markdown_has(editor, needle)) return false;
-    tabs->setCurrentIndex(1);
-    if (!markdown_has(editor, needle)) return false;
-    tabs->setCurrentIndex(0);
-    return markdown_has(editor, needle);
+TB_TEST(pasteImageImportsPng) {
+    tb::test::TempDir temp;
+    Notes n("", 1);
+    std::string link;
+    n.editor.set_image_importer([&](const nuski::gfx::Image& image) {
+        auto png = nuski::gfx::encodePng(image);
+        TB_VERIFY(!png.empty());
+        auto result = AttachmentStore::import_bytes(temp.path(), std::string(png.begin(), png.end()), ".png");
+        TB_VERIFY(result.success);
+        link = result.relative_link;
+        return link;
+    });
+    nuski::gfx::Image pixel{1, 1, {255, 0, 255, 255}};
+    TB_VERIFY(n.editor.paste_image(pixel));
+    TB_COMPARE(n.editor.markdown(), "![](" + link + ")");
+    TB_COMPARE(std::filesystem::file_size(temp.path() / link), nuski::gfx::encodePng(pixel).size());
+    n.editor.set_editable(false);
+    TB_VERIFY(!n.editor.paste_image(pixel));
 }
+TB_TEST(findBarNavigatesAndClearsMatches) {
+    Notes n("one\n\nONE", 1);
+    n.editor.find_in_notes();
+    auto& input = control<ui::LineEdit>(n.editor, "markdownFindInput");
+    TB_COMPARE(n.host.context().focused(), &input);
+    input.setText("one");
+    TB_COMPARE(n.source.selectedText(), "one");
+    control<ui::Button>(n.editor, "markdownFindNext").clicked.emit();
+    TB_COMPARE(n.source.selectedText(), "ONE");
+    control<ui::Button>(n.editor, "markdownFindPrev").clicked.emit();
+    TB_COMPARE(n.source.selectedText(), "one");
+    n.editor.set_active_tab(0);
+    TB_COMPARE(n.visual.find_match_count(), 2u);
+    control<ui::Button>(n.editor, "markdownFindClose").clicked.emit();
+    TB_VERIFY(!control(n.editor, "markdownFindBar").visible);
+    TB_COMPARE(n.visual.find_match_count(), 0u);
 }
-
-void EditorAttachmentTest::visualChecklistRoundTripsThroughSource() {
-    MarkdownEditor editor;
-    QVERIFY(visual_ready(editor, "notes") != nullptr);
-    editor.insert_checklist();
-    QVERIFY(survives_source_tab(editor, "- [ ]"));
-}
-
-void EditorAttachmentTest::visualCodeInsertsWithoutSelection() {
-    MarkdownEditor editor;
-    QVERIFY(visual_ready(editor, "notes") != nullptr);
-    editor.insert_code();
-    QVERIFY(survives_source_tab(editor, "```"));
-}
-
-void EditorAttachmentTest::visualCodeWrapsSelection() {
-    MarkdownEditor editor;
-    QVERIFY(visual_ready(editor, "fn") != nullptr);
-    editor.findChild<QTextEdit*>()->selectAll();
-    editor.insert_code();
-    QVERIFY(markdown_has(editor, "`fn`"));
-}
-
-void EditorAttachmentTest::sourceChecklistSurvivesVisualTab() {
-    MarkdownEditor editor;
-    editor.set_markdown("notes");
-    auto* tabs = editor.findChild<QTabWidget*>();
-    QVERIFY(tabs != nullptr);
-    tabs->setCurrentIndex(1);
-    editor.insert_checklist();
-    QVERIFY(markdown_has(editor, "- [ ]"));
-    tabs->setCurrentIndex(0);
-    QVERIFY(markdown_has(editor, "- [ ]"));
-}
-
-void EditorAttachmentTest::visualQuoteAndHeadingRoundTrip() {
-    MarkdownEditor editor;
-    QVERIFY(visual_ready(editor, "notes") != nullptr);
-    editor.insert_quote();
-    QVERIFY(survives_source_tab(editor, "> "));
-    editor.set_markdown("Section");
-    editor.findChild<QTabWidget*>()->setCurrentIndex(0);
-    editor.insert_heading(2);
-    QVERIFY(survives_source_tab(editor, "## "));
-}
-
-void EditorAttachmentTest::visualBoldInsertsWithoutSelection() {
-    MarkdownEditor editor;
-    QVERIFY(visual_ready(editor, "") != nullptr);
-    editor.insert_bold();
-    QVERIFY(markdown_has(editor, "**"));
-}
-
-QTEST_MAIN(EditorAttachmentTest)
-#include "test_editor_attachment.moc"
+TB_TEST_MAIN()

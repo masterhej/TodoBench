@@ -34,7 +34,7 @@ if [ -n "$timeout_bin" ]; then
     mkdir -p "$smoke_state/config" "$smoke_state/data" "$smoke_state/cache" "$smoke_state/tmp"
     set +e
     XDG_CONFIG_HOME="$smoke_state/config" XDG_DATA_HOME="$smoke_state/data" \
-        XDG_CACHE_HOME="$smoke_state/cache" TMPDIR="$smoke_state/tmp" APPIMAGE_EXTRACT_AND_RUN=1 QT_QPA_PLATFORM=offscreen "$timeout_bin" --signal=TERM --kill-after=2s 4s "$binary"
+        XDG_CACHE_HOME="$smoke_state/cache" TMPDIR="$smoke_state/tmp" APPIMAGE_EXTRACT_AND_RUN=1 TODOBENCH_HEADLESS=1 "$timeout_bin" --signal=TERM --kill-after=2s 4s "$binary"
     status=$?
     set -e
     if [ "$status" -ne 124 ] && [ "$status" -ne 0 ]; then

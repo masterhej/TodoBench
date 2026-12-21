@@ -1,18 +1,21 @@
 # Build, install, and verify TodoBench
 
 TodoBench is GPL-3.0-or-later. Public source:
-<https://github.com/Alex9001/TodoBench>. The CMake project version is authoritative;
+<https://github.com/masterhej/TodoBench>. The CMake project version is authoritative;
 `scripts/version.py` reads it for release naming. Release binaries all come from
 the same tagged commit. See [workspace v1](workspace-format-v1.md) for portable
 editing and snapshots.
 
 ## Build from source
 
-Install CMake 3.24+, Ninja, a C++20 compiler, Qt 6.8.3 (Core/Gui/Widgets/Svg/Network),
-yaml-cpp, libarchive with 7-Zip/LZMA support, and optionally cmark-gfm. Native
-Windows builds use MSVC and the pinned `vcpkg.json` baseline. Linux/macOS may use
-system packages as shown in `.github/workflows/ci.yml`. Set `CMAKE_PREFIX_PATH`
-to your Qt SDK and dependency prefixes. Install Python and 7-Zip for tests.
+Install CMake 3.24+, Ninja, a C++20 compiler, Rust 1.94.0, yaml-cpp, libarchive
+with 7-Zip/LZMA support, and optionally cmark-gfm. CMake prefers a Nuski checkout
+specified by `-DTODOBENCH_NUSKI_DIR=<path>`, then an installed `Nuski` package on
+`CMAKE_PREFIX_PATH`. The `FetchContent` fallback defaults to Nuski `v0.1.0` from
+`https://github.com/cyberfracture/nuski.git`.
+Native Windows builds use MSVC and the pinned `vcpkg.json` baseline. Linux/macOS
+may use system packages as shown in `.github/workflows/ci.yml`. Install Python
+and 7-Zip for tests.
 
 ```
 python -m pip install -r requirements-dev.txt
@@ -26,8 +29,8 @@ On Windows, configure from the MSVC Developer shell and add
 `-DCMAKE_TOOLCHAIN_FILE=<vcpkg>/scripts/buildsystems/vcpkg.cmake`. On Linux, the
 `asan` preset enables AddressSanitizer and UndefinedBehaviorSanitizer. Release
 configuration is `cmake --preset release`. Exact workflow commands and dependency
-versions accompany each source release. Dynamic Qt libraries can be replaced by
-compatible user-built libraries; no publisher key is required to run modifications.
+versions accompany each source release. Nuski is statically linked with no
+publisher-key restriction on modified builds.
 
 ## Packages and unsigned installation
 

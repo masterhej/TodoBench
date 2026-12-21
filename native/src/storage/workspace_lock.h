@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
-#include <QLockFile>
+#include <nuski/core/file_lock.h>
 
 #include <filesystem>
 #include <memory>
@@ -16,7 +16,7 @@ public:
     bool is_held() const { return static_cast<bool>(lock_); }
 
 private:
-    std::unique_ptr<QLockFile> lock_;
+    std::unique_ptr<nuski::core::FileLock> lock_;
 };
 
 }  // namespace todobench

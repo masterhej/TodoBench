@@ -13,7 +13,7 @@ import time
 
 def ready(binary, state, output, *arguments):
     process = subprocess.Popen([str(binary), '--state-dir', str(state), '--startup-check', str(output), *arguments],
-                               env={**os.environ, 'QT_QPA_PLATFORM': 'offscreen'})
+                               env={**os.environ, 'TODOBENCH_HEADLESS': '1'})
     try:
         for _ in range(100):
             if output.exists():
@@ -36,13 +36,20 @@ def stop(process):
     process.wait(timeout=10)
 
 
+def diagnostics_env():
+    env = dict(os.environ)
+    for key in ('DISPLAY', 'WAYLAND_DISPLAY', 'TODOBENCH_HEADLESS'):
+        env.pop(key, None)
+    return env
+
+
 def main():
     binary = Path(sys.argv[1]).resolve()
     with tempfile.TemporaryDirectory() as temporary:
         root = Path(temporary)
         state = root / 'state'
         diagnostic = subprocess.run([str(binary), '--state-dir', str(state), '--diagnostics'],
-                                    env={**os.environ, 'QT_QPA_PLATFORM': 'unavailable'},
+                                    env=diagnostics_env(),
                                     capture_output=True, text=True, check=True)
         assert 'GUI not initialized' in diagnostic.stdout
         assert 'Process architecture:' in diagnostic.stdout
@@ -56,7 +63,7 @@ def main():
                 os.kill(primary.pid, signal.SIGSTOP)
                 try:
                     failure = subprocess.run([str(binary), '--state-dir', str(state), '--startup-check', str(root / 'failed.json')],
-                                             env={**os.environ, 'QT_QPA_PLATFORM': 'offscreen'}, timeout=10)
+                                             env={**os.environ, 'TODOBENCH_HEADLESS': '1'}, timeout=10)
                     assert failure.returncode != 0
                     assert json.loads((root / 'failed.json').read_text())['state'] == 'ipc-failed'
                 finally:

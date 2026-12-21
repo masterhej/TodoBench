@@ -1,48 +1,56 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "storage/recovery_journal.h"
 
-#include <QJsonArray>
-#include <QJsonDocument>
-#include <QJsonObject>
-#include <QSaveFile>
-#include <QUuid>
+#include <nuski/core/crypto.h>
+#include <nuski/core/fs.h>
+#include <nuski/core/json.h>
 
 #include <fstream>
+#include <stdexcept>
 
 namespace todobench {
 namespace {
+using nuski::core::JsonValue;
 
-bool write_record(const std::filesystem::path& path, const JournalRecord& record, std::string& error) {
-    QJsonArray paths;
-    for (const auto& value : record.paths) paths.append(QString::fromStdString(value));
-    QJsonObject object;
-    object["id"] = QString::fromStdString(record.id);
-    object["operation"] = QString::fromStdString(record.operation);
-    object["phase"] = record.phase == JournalPhase::Started ? "started" : "completed";
-    object["paths"] = paths;
-    QSaveFile file(QString::fromStdString(path.string()));
-    if (!file.open(QIODevice::WriteOnly)) { error = file.errorString().toStdString(); return false; }
-    const auto bytes = QJsonDocument(object).toJson(QJsonDocument::Indented);
-    if (file.write(bytes) != bytes.size() || !file.commit()) { error = file.errorString().toStdString(); return false; }
-    return true;
-}
-
-bool read_record(const std::filesystem::path& path, JournalRecord& record, std::string& error) {
-    std::ifstream input(path, std::ios::binary);
-    if (!input) { error = "unable to read journal: " + path.string(); return false; }
-    const std::string bytes((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
-    QJsonParseError parse_error;
-    const auto document = QJsonDocument::fromJson(QByteArray::fromStdString(bytes), &parse_error);
-    if (parse_error.error != QJsonParseError::NoError || !document.isObject()) {
-        error = "invalid recovery journal: " + path.string();
+bool write_record(const std::filesystem::path& path, const JsonValue& record, std::string& error) {
+    try {
+        return nuski::core::AtomicFile::write(path, record.serialize(4) + '\n', &error, true);
+    } catch (const std::invalid_argument& failure) {
+        error = failure.what();
         return false;
     }
-    const auto object = document.object();
-    record.id = object.value("id").toString().toStdString();
-    record.operation = object.value("operation").toString().toStdString();
-    record.phase = object.value("phase").toString() == "completed" ? JournalPhase::Completed : JournalPhase::Started;
-    for (const auto& value : object.value("paths").toArray()) record.paths.push_back(value.toString().toStdString());
-    return !record.id.empty() && !record.operation.empty();
+}
+
+std::string string_field(const JsonValue::Object& object, const char* key) {
+    const auto it = object.find(key);
+    if (it == object.end()) return {};
+    const auto* text = it->second.getIf<std::string>();
+    return text ? *text : "";
+}
+
+std::optional<JsonValue::Object> read_record(const std::filesystem::path& path, std::string& error) {
+    std::ifstream input(path, std::ios::binary);
+    if (!input) { error = "unable to read journal: " + path.string(); return std::nullopt; }
+    const std::string bytes((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+    auto document = JsonValue::parse(bytes);
+    auto* object = document ? document->getIf<JsonValue::Object>() : nullptr;
+    if (!object || string_field(*object, "id").empty() || string_field(*object, "operation").empty()) {
+        error = "invalid recovery journal: " + path.string();
+        return std::nullopt;
+    }
+    return std::move(*object);
+}
+
+JournalRecord started_record(const JsonValue::Object& object) {
+    JournalRecord record{string_field(object, "id"), string_field(object, "operation"), JournalPhase::Started, {}};
+    const auto it = object.find("paths");
+    if (it == object.end()) return record;
+    if (const auto* paths = it->second.getIf<JsonValue::Array>()) {
+        for (const auto& value : *paths) {
+            if (const auto* path = value.getIf<std::string>()) record.paths.push_back(*path);
+        }
+    }
+    return record;
 }
 
 }  // namespace
@@ -55,15 +63,17 @@ bool RecoveryJournal::begin(const std::string& operation, const std::vector<std:
     std::error_code filesystem_error;
     std::filesystem::create_directories(root_, filesystem_error);
     if (filesystem_error) { error = filesystem_error.message(); return false; }
-    id = QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString();
-    return write_record(journal_path(id), {id, operation, JournalPhase::Started, paths}, error);
+    id = nuski::core::uuidV4();
+    JsonValue::Object object{{"id", id}, {"operation", operation}, {"phase", "started"}};
+    object["paths"] = JsonValue::Array(paths.begin(), paths.end());
+    return write_record(journal_path(id), std::move(object), error);
 }
 
 bool RecoveryJournal::complete(const std::string& id, std::string& error) const {
-    JournalRecord record;
-    if (!read_record(journal_path(id), record, error)) return false;
-    record.phase = JournalPhase::Completed;
-    return write_record(journal_path(id), record, error);
+    auto object = read_record(journal_path(id), error);
+    if (!object) return false;
+    (*object)["phase"] = "completed";
+    return write_record(journal_path(id), std::move(*object), error);
 }
 
 std::vector<JournalRecord> RecoveryJournal::incomplete(std::string& error) const {
@@ -71,9 +81,9 @@ std::vector<JournalRecord> RecoveryJournal::incomplete(std::string& error) const
     if (!std::filesystem::exists(root_)) return records;
     for (const auto& entry : std::filesystem::directory_iterator(root_)) {
         if (!entry.is_regular_file() || entry.path().extension() != ".json") continue;
-        JournalRecord record;
-        if (!read_record(entry.path(), record, error)) return {};
-        if (record.phase == JournalPhase::Started) records.push_back(std::move(record));
+        const auto object = read_record(entry.path(), error);
+        if (!object) return {};
+        if (string_field(*object, "phase") != "completed") records.push_back(started_record(*object));
     }
     return records;
 }

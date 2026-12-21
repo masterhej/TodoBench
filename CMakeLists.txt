@@ -1,14 +1,11 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(TodoBench VERSION 0.1.5 LANGUAGES CXX)
+project(TodoBench VERSION 0.2.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
-set(CMAKE_AUTOMOC ON)
-set(CMAKE_AUTOUIC ON)
-set(CMAKE_AUTORCC ON)
 
 if(MSVC)
     add_compile_options(/utf-8)
@@ -19,13 +16,67 @@ if(MSVC)
 endif()
 
 option(TODOBENCH_BUILD_TESTS "Build TodoBench tests" ON)
+set(TODOBENCH_NUSKI_DIR "" CACHE PATH "Path to a local Nuski source checkout")
+set(TODOBENCH_NUSKI_GIT_REPOSITORY "https://github.com/cyberfracture/nuski.git"
+    CACHE STRING "Git repository URL for Nuski FetchContent fallback")
+set(TODOBENCH_NUSKI_GIT_TAG "v0.1.0"
+    CACHE STRING "Git tag or commit for the Nuski FetchContent fallback only (TODOBENCH_NUSKI_DIR and CMAKE_PREFIX_PATH take precedence)")
 
-find_package(Qt6 6.8 REQUIRED COMPONENTS Core Gui Widgets Svg Concurrent Test Network)
+if(TODOBENCH_NUSKI_DIR)
+    set(NUSKI_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+    set(NUSKI_BUILD_GALLERY OFF CACHE BOOL "" FORCE)
+    set(NUSKI_INSTALL OFF CACHE BOOL "" FORCE)
+    add_subdirectory("${TODOBENCH_NUSKI_DIR}" "${CMAKE_BINARY_DIR}/_deps/nuski-build" EXCLUDE_FROM_ALL)
+else()
+    find_package(Nuski CONFIG QUIET COMPONENTS core gfx window gpu ui desktop agent)
+    if(NOT Nuski_FOUND)
+        include(FetchContent)
+        set(NUSKI_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+        set(NUSKI_BUILD_GALLERY OFF CACHE BOOL "" FORCE)
+        set(NUSKI_INSTALL OFF CACHE BOOL "" FORCE)
+        FetchContent_Declare(Nuski
+            GIT_REPOSITORY "${TODOBENCH_NUSKI_GIT_REPOSITORY}"
+            GIT_TAG "${TODOBENCH_NUSKI_GIT_TAG}"
+        )
+        FetchContent_MakeAvailable(Nuski)
+    endif()
+endif()
+
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
 find_package(yaml-cpp CONFIG REQUIRED)
 if(NOT TARGET yaml-cpp::yaml-cpp)
     add_library(yaml-cpp::yaml-cpp ALIAS yaml-cpp)
 endif()
 find_package(LibArchive REQUIRED)
+set(TODOBENCH_LIBARCHIVE_EXTRA_LIBS "")
+if(LibArchive_LIBRARIES MATCHES "\\.a$")
+    find_package(Iconv QUIET)
+    if(TARGET Iconv::Iconv)
+        list(APPEND TODOBENCH_LIBARCHIVE_EXTRA_LIBS Iconv::Iconv)
+    endif()
+    find_package(ZLIB QUIET)
+    if(TARGET ZLIB::ZLIB)
+        list(APPEND TODOBENCH_LIBARCHIVE_EXTRA_LIBS ZLIB::ZLIB)
+    endif()
+    find_package(BZip2 QUIET)
+    if(TARGET BZip2::BZip2)
+        list(APPEND TODOBENCH_LIBARCHIVE_EXTRA_LIBS BZip2::BZip2)
+    endif()
+    find_package(LibLZMA QUIET)
+    if(TARGET LibLZMA::LibLZMA)
+        list(APPEND TODOBENCH_LIBARCHIVE_EXTRA_LIBS LibLZMA::LibLZMA)
+    endif()
+    find_package(zstd CONFIG QUIET)
+    if(TARGET zstd::libzstd_static)
+        list(APPEND TODOBENCH_LIBARCHIVE_EXTRA_LIBS zstd::libzstd_static)
+    elseif(TARGET zstd::libzstd_shared)
+        list(APPEND TODOBENCH_LIBARCHIVE_EXTRA_LIBS zstd::libzstd_shared)
+    endif()
+    find_package(lz4 CONFIG QUIET)
+    if(TARGET lz4::lz4)
+        list(APPEND TODOBENCH_LIBARCHIVE_EXTRA_LIBS lz4::lz4)
+    endif()
+endif()
 find_package(Threads REQUIRED)
 find_package(cmark-gfm CONFIG QUIET)
 find_package(cmark-gfm-extensions CONFIG QUIET)
@@ -33,8 +84,42 @@ find_library(CMARK_EXTENSIONS_LIBRARY NAMES cmark-gfm-extensions)
 find_path(CMARK_INCLUDE_DIR NAMES cmark-gfm.h)
 find_library(CMARK_LIBRARY NAMES cmark-gfm cmark)
 
+# Generate deterministic embedded workflow and Lucide SVG icon headers.
+set(TODOBENCH_GENERATED_DIR "${CMAKE_BINARY_DIR}/generated")
+set(TODOBENCH_EMBEDDED_WORKFLOWS_H "${TODOBENCH_GENERATED_DIR}/storage/todobench_embedded_workflows.h")
+set(TODOBENCH_EMBEDDED_ICONS_H "${TODOBENCH_GENERATED_DIR}/app/todobench_embedded_icons.h")
+file(GLOB TODOBENCH_LUCIDE_SVGS CONFIGURE_DEPENDS
+    "${CMAKE_SOURCE_DIR}/native/resources/icons/lucide/*.svg"
+)
+add_custom_command(
+    OUTPUT "${TODOBENCH_EMBEDDED_WORKFLOWS_H}" "${TODOBENCH_EMBEDDED_ICONS_H}"
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/scripts/embed-resources.py"
+            --workflows "${CMAKE_SOURCE_DIR}/native/resources/workflows.json"
+            --icons-dir "${CMAKE_SOURCE_DIR}/native/resources/icons/lucide"
+            --app-icon "${CMAKE_SOURCE_DIR}/packaging/linux/todobench.svg"
+            --out-workflows-header "${TODOBENCH_EMBEDDED_WORKFLOWS_H}"
+            --out-icons-header "${TODOBENCH_EMBEDDED_ICONS_H}"
+    DEPENDS "${CMAKE_SOURCE_DIR}/scripts/embed-resources.py"
+            "${CMAKE_SOURCE_DIR}/native/resources/workflows.json"
+            "${CMAKE_SOURCE_DIR}/packaging/linux/todobench.svg"
+            ${TODOBENCH_LUCIDE_SVGS}
+    COMMENT "Generating embedded workflow and SVG icon headers"
+    VERBATIM
+)
+add_custom_target(todobench_embedded_resources_gen
+    DEPENDS "${TODOBENCH_EMBEDDED_WORKFLOWS_H}" "${TODOBENCH_EMBEDDED_ICONS_H}"
+)
+add_library(todobench_embedded_resources INTERFACE)
+add_dependencies(todobench_embedded_resources todobench_embedded_resources_gen)
+target_include_directories(todobench_embedded_resources INTERFACE "${TODOBENCH_GENERATED_DIR}")
+
 add_library(todobench_core
     native/src/domain/model.cpp
+    native/src/domain/time_types.cpp
+    native/src/domain/timezone.cpp
+    native/src/domain/markdown_doc_model.cpp
+    native/src/domain/markdown_commands.cpp
+    native/src/domain/markdown_diff.cpp
     native/src/domain/markdown_validation.cpp
     native/src/domain/filter.cpp
     native/src/domain/filter_session.cpp
@@ -46,16 +131,17 @@ add_library(todobench_core
     native/src/domain/reminder_scheduler.cpp
     native/src/domain/recurrence.cpp
     native/src/storage/front_matter_codec.cpp
+    native/src/storage/ini_settings.cpp
     native/src/storage/workspace_scanner.cpp
     native/src/storage/workspace_store.cpp
     native/src/app/startup_diagnostics.cpp
+    native/src/app/workspace_controller.cpp
     native/src/storage/command_transaction.cpp
     native/src/storage/directory_names.cpp
     native/src/storage/markdown_links.cpp
     native/src/storage/tutorial_workspace.cpp
     native/src/storage/workspace_creation.cpp
     native/src/storage/sample_workspaces.cpp
-    native/resources/workflows.qrc
     native/src/storage/settings_codec.cpp
     native/src/storage/mdbase_bridge_client.cpp
     native/src/storage/mdbase_transfer.cpp
@@ -78,7 +164,6 @@ add_library(todobench_core
     native/src/storage/machine_state.cpp
 )
 
-target_include_directories(todobench_core PUBLIC native/src)
 # Rust bridge: compiled staticlib + C header under native/mdbase_bridge.
 # The bridge is built via Cargo (pinned 1.94.0, locked Cargo.lock) and linked
 # into the native process. No CLI/server/runtime is started.
@@ -140,8 +225,16 @@ else()
 endif()
 
 target_include_directories(todobench_core PUBLIC native/src)
-target_link_libraries(todobench_core PUBLIC Qt6::Core Qt6::Concurrent yaml-cpp::yaml-cpp LibArchive::LibArchive todobench_mdbase_bridge)
+target_link_libraries(todobench_core PUBLIC
+    Nuski::core
+    yaml-cpp::yaml-cpp
+    LibArchive::LibArchive
+    ${TODOBENCH_LIBARCHIVE_EXTRA_LIBS}
+    todobench_mdbase_bridge
+    todobench_embedded_resources
+)
 target_compile_features(todobench_core PUBLIC cxx_std_20)
+target_compile_definitions(todobench_core PUBLIC TODOBENCH_VERSION="${PROJECT_VERSION}")
 if(TARGET libcmark-gfm AND TARGET libcmark-gfm-extensions)
     target_compile_definitions(todobench_core PRIVATE TODOBENCH_HAS_CMARK=1)
     target_link_libraries(todobench_core PRIVATE libcmark-gfm libcmark-gfm-extensions)
@@ -150,7 +243,7 @@ elseif(CMARK_INCLUDE_DIR AND CMARK_LIBRARY AND CMARK_EXTENSIONS_LIBRARY)
     target_include_directories(todobench_core PRIVATE ${CMARK_INCLUDE_DIR})
     target_link_libraries(todobench_core PRIVATE ${CMARK_LIBRARY} ${CMARK_EXTENSIONS_LIBRARY})
 else()
-    message(STATUS "cmark-gfm not found: visual Markdown editing uses the Qt Markdown subset")
+    message(STATUS "cmark-gfm not found: Markdown parsing uses built-in GFM document model")
 endif()
 
 target_compile_options(todobench_core PRIVATE
@@ -158,40 +251,111 @@ target_compile_options(todobench_core PRIVATE
     $<$<CXX_COMPILER_ID:MSVC>:/W4>
 )
 
-add_library(todobench_icons native/src/app/icons.cpp native/resources/icons.qrc)
+add_library(todobench_icons
+    native/src/app/icons.cpp
+)
 target_include_directories(todobench_icons PUBLIC native/src)
-target_link_libraries(todobench_icons PUBLIC Qt6::Widgets Qt6::Svg)
-target_link_libraries(todobench_core PUBLIC todobench_icons)
-target_compile_definitions(todobench_core PUBLIC TODOBENCH_VERSION="${PROJECT_VERSION}")
+target_link_libraries(todobench_icons PUBLIC
+    Nuski::ui
+    todobench_embedded_resources
+)
+target_compile_features(todobench_icons PUBLIC cxx_std_20)
 
 add_library(todobench_theme
     native/src/app/theme.cpp
+    native/src/app/color_picker.cpp
     native/src/app/theme_editor.cpp
 )
-target_link_libraries(todobench_theme PUBLIC todobench_core Qt6::Widgets)
+target_link_libraries(todobench_theme PUBLIC
+    todobench_core
+    todobench_icons
+    Nuski::ui
+)
 
-add_library(todobench_task_presentation native/src/app/task_presentation.cpp)
-target_link_libraries(todobench_task_presentation PUBLIC todobench_core Qt6::Widgets)
+add_library(todobench_task_presentation
+    native/src/app/task_presentation.cpp
+)
+target_link_libraries(todobench_task_presentation PUBLIC
+    todobench_core
+    todobench_icons
+    Nuski::ui
+)
 
-add_executable(TodoBench
-    native/src/app/main.cpp
-    native/src/app/workspace_controller.cpp
+add_library(todobench_markdown
+    native/src/app/markdown_editor.cpp
+    native/src/app/markdown_visual_view.cpp
+    native/src/app/markdown_history_view.cpp
+)
+target_link_libraries(todobench_markdown PUBLIC
+    todobench_core
+    todobench_icons
+    Nuski::ui
+    Nuski::desktop
+)
+
+add_library(todobench_notifications
+    native/src/app/desktop_notifications.cpp
+)
+target_include_directories(todobench_notifications PUBLIC native/src)
+target_link_libraries(todobench_notifications PUBLIC
+    Nuski::desktop
+)
+target_compile_features(todobench_notifications PUBLIC cxx_std_20)
+
+add_library(todobench_ui_app
     native/src/app/main_window.cpp
     native/src/app/main_window_workflows.cpp
     native/src/app/main_window_context.cpp
     native/src/app/onboarding_wizard.cpp
     native/src/app/mdbase_transfer_wizard.cpp
-    native/src/app/markdown_editor.cpp
+    native/src/app/calendar_picker.cpp
     native/src/app/task_schedule_editor.cpp
     native/src/app/settings_dialog.cpp
     native/src/app/instance_guard.cpp
 )
-target_link_libraries(TodoBench PRIVATE todobench_task_presentation todobench_theme Qt6::Gui Qt6::Widgets Qt6::Network Qt6::Concurrent)
+target_link_libraries(todobench_ui_app PUBLIC
+    todobench_core
+    todobench_icons
+    todobench_theme
+    todobench_task_presentation
+    todobench_markdown
+    todobench_notifications
+    Nuski::ui
+    Nuski::window
+    Nuski::gpu
+    Nuski::desktop
+)
+
+foreach(ui_lib IN ITEMS
+    todobench_icons
+    todobench_theme
+    todobench_task_presentation
+    todobench_markdown
+    todobench_notifications
+    todobench_ui_app
+)
+    target_compile_options(${ui_lib} PRIVATE
+        $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic>
+        $<$<CXX_COMPILER_ID:MSVC>:/W4>
+    )
+endforeach()
+
+add_executable(TodoBench
+    native/src/app/main.cpp
+)
+target_link_libraries(TodoBench PRIVATE todobench_ui_app)
+target_compile_options(TodoBench PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic>
+    $<$<CXX_COMPILER_ID:MSVC>:/W4>
+)
 set_target_properties(TodoBench PROPERTIES
     WIN32_EXECUTABLE TRUE
     MACOSX_BUNDLE TRUE
     OUTPUT_NAME TodoBench
 )
+if(MSVC)
+    target_link_options(TodoBench PRIVATE /ENTRY:mainCRTStartup)
+endif()
 
 include(CTest)
 if(TODOBENCH_BUILD_TESTS)
@@ -216,147 +380,47 @@ if(TODOBENCH_BUILD_TESTS)
     add_custom_target(mdbase_oracle_build ALL
         DEPENDS "${TODOBENCH_MDBASE_ORACLE_ROOT}/dist/index.js")
     enable_testing()
-    find_package(Python3 REQUIRED COMPONENTS Interpreter)
-    add_test(NAME test_startup COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/scripts/test-startup.py $<TARGET_FILE:TodoBench>)
-    add_executable(test_interoperability native/tests/test_interoperability.cpp native/src/app/markdown_editor.cpp)
-    target_link_libraries(test_interoperability PRIVATE todobench_core Qt6::Test)
-    add_test(NAME test_interoperability COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/scripts/run-qt-test.py $<TARGET_FILE:test_interoperability>)
-    set_tests_properties(test_interoperability PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
+    function(todobench_add_core_test test_name test_source)
+        add_executable(${test_name} ${test_source})
+        target_link_libraries(${test_name} PRIVATE todobench_core)
+        target_compile_features(${test_name} PRIVATE cxx_std_20)
+        target_compile_options(${test_name} PRIVATE
+            $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic>
+            $<$<CXX_COMPILER_ID:MSVC>:/W4>
+        )
+        add_test(NAME ${test_name} COMMAND ${test_name})
+        set_tests_properties(${test_name} PROPERTIES TIMEOUT 120)
+    endfunction()
+
+    todobench_add_core_test(test_timezone_unit native/tests/test_timezone_unit.cpp)
+    todobench_add_core_test(test_markdown_model_unit native/tests/test_markdown_model_unit.cpp)
+    todobench_add_core_test(test_infra_unit native/tests/test_infra_unit.cpp)
+    todobench_add_core_test(test_front_matter native/tests/test_front_matter.cpp)
+    todobench_add_core_test(test_project_filter_labels native/tests/test_project_filter_labels.cpp)
+    todobench_add_core_test(test_domain native/tests/test_domain.cpp)
+    todobench_add_core_test(test_reliable_storage native/tests/test_reliable_storage.cpp)
+    todobench_add_core_test(test_command_history native/tests/test_command_history.cpp)
+    todobench_add_core_test(test_task_commands native/tests/test_task_commands.cpp)
+    todobench_add_core_test(test_views native/tests/test_views.cpp)
+    todobench_add_core_test(test_archive native/tests/test_archive.cpp)
+    todobench_add_core_test(test_sample_workspaces native/tests/test_sample_workspaces.cpp)
+    todobench_add_core_test(test_tutorial_workspace native/tests/test_tutorial_workspace.cpp)
+    todobench_add_core_test(test_workspace_scanner native/tests/test_workspace_scanner.cpp)
+    todobench_add_core_test(test_mdbase_bridge native/tests/test_mdbase_bridge.cpp)
+    todobench_add_core_test(test_mdbase_export native/tests/test_mdbase_export.cpp)
+    todobench_add_core_test(test_mdbase_transfer native/tests/test_mdbase_transfer.cpp)
+    todobench_add_core_test(test_mdbase_matrix native/tests/test_mdbase_matrix.cpp)
+
     add_executable(interop_driver native/tests/interop_driver.cpp)
     target_link_libraries(interop_driver PRIVATE todobench_core)
-    add_test(NAME reference_interop COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/scripts/reference-interop.py $<TARGET_FILE:interop_driver>)
+    target_compile_features(interop_driver PRIVATE cxx_std_20)
+    add_test(NAME reference_interop
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/scripts/reference-interop.py $<TARGET_FILE:interop_driver>)
+    set_tests_properties(reference_interop PROPERTIES TIMEOUT 120)
 
-    add_executable(test_front_matter native/tests/test_front_matter.cpp)
-    target_link_libraries(test_front_matter PRIVATE todobench_core Qt6::Test)
-    target_compile_features(test_front_matter PRIVATE cxx_std_20)
-    add_test(NAME test_front_matter COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/scripts/run-qt-test.py $<TARGET_FILE:test_front_matter>)
-
-    add_executable(test_project_filter_labels native/tests/test_project_filter_labels.cpp)
-    target_link_libraries(test_project_filter_labels PRIVATE todobench_core Qt6::Test)
-    add_test(NAME test_project_filter_labels COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/scripts/run-qt-test.py $<TARGET_FILE:test_project_filter_labels>)
-
-    add_executable(test_domain native/tests/test_domain.cpp)
-    target_link_libraries(test_domain PRIVATE todobench_core Qt6::Test)
-    target_compile_features(test_domain PRIVATE cxx_std_20)
-    add_test(NAME test_domain COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/scripts/run-qt-test.py $<TARGET_FILE:test_domain>)
-
-    add_executable(test_reliable_storage native/tests/test_reliable_storage.cpp)
-    target_link_libraries(test_reliable_storage PRIVATE todobench_core Qt6::Widgets Qt6::Test)
-    target_sources(test_reliable_storage PRIVATE native/src/app/workspace_controller.cpp)
-    target_compile_features(test_reliable_storage PRIVATE cxx_std_20)
-    add_test(NAME test_reliable_storage COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/scripts/run-qt-test.py $<TARGET_FILE:test_reliable_storage>)
-
-    add_executable(test_editor_attachment
-        native/tests/test_editor_attachment.cpp
-        native/src/app/markdown_editor.cpp
-    )
-    target_link_libraries(test_editor_attachment PRIVATE todobench_core Qt6::Widgets Qt6::Test)
-    target_compile_features(test_editor_attachment PRIVATE cxx_std_20)
-    add_test(NAME test_editor_attachment COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/scripts/run-qt-test.py $<TARGET_FILE:test_editor_attachment>)
-
-    add_executable(test_command_history native/tests/test_command_history.cpp native/src/app/workspace_controller.cpp)
-    target_link_libraries(test_command_history PRIVATE todobench_core Qt6::Widgets Qt6::Test)
-    add_test(NAME test_command_history COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/scripts/run-qt-test.py $<TARGET_FILE:test_command_history>)
-
-    add_executable(test_task_commands native/tests/test_task_commands.cpp)
-    target_link_libraries(test_task_commands PRIVATE todobench_core Qt6::Widgets Qt6::Test)
-    target_sources(test_task_commands PRIVATE native/src/app/workspace_controller.cpp)
-    target_compile_features(test_task_commands PRIVATE cxx_std_20)
-    add_test(NAME test_task_commands COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/scripts/run-qt-test.py $<TARGET_FILE:test_task_commands>)
-
-    add_executable(test_views native/tests/test_views.cpp)
-    target_link_libraries(test_views PRIVATE todobench_core Qt6::Test)
-    target_compile_features(test_views PRIVATE cxx_std_20)
-    add_test(NAME test_views COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/scripts/run-qt-test.py $<TARGET_FILE:test_views>)
-
-    add_executable(test_archive native/tests/test_archive.cpp)
-    target_link_libraries(test_archive PRIVATE todobench_core Qt6::Test)
-    target_compile_features(test_archive PRIVATE cxx_std_20)
-    add_test(NAME test_archive COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/scripts/run-qt-test.py $<TARGET_FILE:test_archive>)
-
-    add_executable(test_theme native/tests/test_theme.cpp)
-    target_link_libraries(test_theme PRIVATE todobench_theme Qt6::Test)
-    add_test(NAME test_theme COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/scripts/run-qt-test.py $<TARGET_FILE:test_theme>)
-
-    add_executable(test_sample_workspaces native/tests/test_sample_workspaces.cpp)
-    target_link_libraries(test_sample_workspaces PRIVATE todobench_core Qt6::Test)
-    add_test(NAME test_sample_workspaces COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/scripts/run-qt-test.py $<TARGET_FILE:test_sample_workspaces>)
-
-    add_executable(test_onboarding native/tests/test_onboarding.cpp native/src/app/onboarding_wizard.cpp)
-    target_link_libraries(test_onboarding PRIVATE todobench_theme Qt6::Test)
-    add_test(NAME test_onboarding COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/scripts/run-qt-test.py $<TARGET_FILE:test_onboarding>)
-
-    add_executable(test_tutorial_workspace native/tests/test_tutorial_workspace.cpp)
-    target_link_libraries(test_tutorial_workspace PRIVATE todobench_core Qt6::Test)
-    add_test(NAME test_tutorial_workspace COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/scripts/run-qt-test.py $<TARGET_FILE:test_tutorial_workspace>)
-
-    add_executable(test_workspace_scanner native/tests/test_workspace_scanner.cpp)
-    target_link_libraries(test_workspace_scanner PRIVATE todobench_core Qt6::Test)
-    target_compile_features(test_workspace_scanner PRIVATE cxx_std_20)
-    add_test(NAME test_workspace_scanner COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/scripts/run-qt-test.py $<TARGET_FILE:test_workspace_scanner>)
-
-    add_executable(test_task_schedule_editor
-        native/tests/test_task_schedule_editor.cpp
-        native/src/app/task_schedule_editor.cpp
-    )
-    target_link_libraries(test_task_schedule_editor PRIVATE todobench_core Qt6::Widgets Qt6::Test)
-    target_compile_features(test_task_schedule_editor PRIVATE cxx_std_20)
-    add_test(NAME test_task_schedule_editor COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/scripts/run-qt-test.py $<TARGET_FILE:test_task_schedule_editor>)
-
-    add_executable(test_task_presentation native/tests/test_task_presentation.cpp)
-    target_link_libraries(test_task_presentation PRIVATE todobench_task_presentation Qt6::Test)
-    add_test(NAME test_task_presentation COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/scripts/run-qt-test.py $<TARGET_FILE:test_task_presentation>)
-    set_tests_properties(test_task_presentation PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
-
-    add_executable(test_main_window
-        native/tests/test_main_window.cpp
-        native/src/app/main_window.cpp
-        native/src/app/main_window_workflows.cpp
-        native/src/app/main_window_context.cpp
-        native/src/app/onboarding_wizard.cpp
-        native/src/app/mdbase_transfer_wizard.cpp
-        native/src/app/markdown_editor.cpp
-        native/src/app/task_schedule_editor.cpp
-        native/src/app/settings_dialog.cpp
-        native/src/app/workspace_controller.cpp
-    )
-    target_link_libraries(test_main_window PRIVATE todobench_task_presentation todobench_theme Qt6::Gui Qt6::Widgets Qt6::Network Qt6::Concurrent Qt6::Test)
-    target_compile_features(test_main_window PRIVATE cxx_std_20)
-    add_test(NAME test_main_window COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/scripts/run-qt-test.py $<TARGET_FILE:test_main_window>)
-
-    add_executable(test_mdbase_bridge native/tests/test_mdbase_bridge.cpp)
-    target_link_libraries(test_mdbase_bridge PRIVATE todobench_core Qt6::Test)
-    target_compile_features(test_mdbase_bridge PRIVATE cxx_std_20)
-    add_test(NAME test_mdbase_bridge COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/scripts/run-qt-test.py $<TARGET_FILE:test_mdbase_bridge>)
-
-    add_executable(test_mdbase_export native/tests/test_mdbase_export.cpp)
-    target_link_libraries(test_mdbase_export PRIVATE todobench_core Qt6::Test)
-    target_sources(test_mdbase_export PRIVATE native/src/app/workspace_controller.cpp)
-    target_compile_features(test_mdbase_export PRIVATE cxx_std_20)
-    add_test(NAME test_mdbase_export COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/scripts/run-qt-test.py $<TARGET_FILE:test_mdbase_export>)
-
-    add_executable(test_mdbase_transfer native/tests/test_mdbase_transfer.cpp)
-    target_link_libraries(test_mdbase_transfer PRIVATE todobench_core Qt6::Test)
-    target_sources(test_mdbase_transfer PRIVATE native/src/app/workspace_controller.cpp)
-    target_compile_features(test_mdbase_transfer PRIVATE cxx_std_20)
-    add_test(NAME test_mdbase_transfer COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/scripts/run-qt-test.py $<TARGET_FILE:test_mdbase_transfer>)
-
-    add_executable(test_mdbase_wizard
-        native/tests/test_mdbase_wizard.cpp
-        native/src/app/mdbase_transfer_wizard.cpp
-    )
-    target_link_libraries(test_mdbase_wizard PRIVATE todobench_core Qt6::Widgets Qt6::Concurrent Qt6::Test)
-    target_compile_features(test_mdbase_wizard PRIVATE cxx_std_20)
-    add_test(NAME test_mdbase_wizard COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/scripts/run-qt-test.py $<TARGET_FILE:test_mdbase_wizard>)
-
-    add_executable(test_mdbase_matrix native/tests/test_mdbase_matrix.cpp)
-    target_link_libraries(test_mdbase_matrix PRIVATE todobench_core Qt6::Test)
-    target_sources(test_mdbase_matrix PRIVATE native/src/app/workspace_controller.cpp)
-    target_compile_features(test_mdbase_matrix PRIVATE cxx_std_20)
-    add_test(NAME test_mdbase_matrix COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/scripts/run-qt-test.py $<TARGET_FILE:test_mdbase_matrix>)
     add_executable(mdbase_transfer_driver native/tests/mdbase_transfer_driver.cpp)
-    target_link_libraries(mdbase_transfer_driver PRIVATE todobench_core Qt6::Core)
-    target_sources(mdbase_transfer_driver PRIVATE native/src/app/workspace_controller.cpp)
+    target_link_libraries(mdbase_transfer_driver PRIVATE todobench_core)
     target_compile_features(mdbase_transfer_driver PRIVATE cxx_std_20)
     # Oracle verification: independent TS implementation (pinned 885c4f) exercises same fixtures.
     # Must not be silently skipped if oracle is missing.
@@ -369,27 +433,40 @@ if(TODOBENCH_BUILD_TESTS)
     )
     set_tests_properties(mdbase_oracle_interop PROPERTIES TIMEOUT 90)
 
-    set_tests_properties(
-        test_front_matter
-        test_domain
-        test_project_filter_labels
-        test_reliable_storage
-        test_editor_attachment
-        test_task_commands
-        test_views
-        test_archive
-        test_workspace_scanner
-        test_tutorial_workspace
-        test_sample_workspaces
-        test_onboarding
-        test_theme
-        test_task_schedule_editor
-        test_main_window
-        test_mdbase_bridge
-        test_mdbase_export
-        test_mdbase_transfer
-        PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
-    )
+    add_test(NAME test_startup
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/scripts/test-startup.py $<TARGET_FILE:TodoBench>)
+    set_tests_properties(test_startup PROPERTIES TIMEOUT 120)
+
+    function(todobench_add_ui_test test_name test_source)
+        add_executable(${test_name} ${test_source})
+        target_link_libraries(${test_name} PRIVATE todobench_ui_app Nuski::agent)
+        target_compile_features(${test_name} PRIVATE cxx_std_20)
+        target_compile_options(${test_name} PRIVATE
+            $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic>
+            $<$<CXX_COMPILER_ID:MSVC>:/W4>
+        )
+        add_test(NAME ${test_name} COMMAND ${test_name})
+        set_tests_properties(${test_name} PROPERTIES TIMEOUT 120)
+    endfunction()
+
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        find_program(DBUS_RUN_SESSION_EXECUTABLE dbus-run-session REQUIRED)
+        add_executable(test_desktop_notifications native/tests/test_desktop_notifications.cpp)
+        target_link_libraries(test_desktop_notifications PRIVATE todobench_notifications todobench_core)
+        target_compile_features(test_desktop_notifications PRIVATE cxx_std_20)
+        add_test(NAME test_desktop_notifications
+            COMMAND ${DBUS_RUN_SESSION_EXECUTABLE} -- $<TARGET_FILE:test_desktop_notifications>)
+        set_tests_properties(test_desktop_notifications PROPERTIES TIMEOUT 60)
+    endif()
+
+    todobench_add_ui_test(test_interoperability native/tests/test_interoperability.cpp)
+    todobench_add_ui_test(test_editor_attachment native/tests/test_editor_attachment.cpp)
+    todobench_add_ui_test(test_theme native/tests/test_theme.cpp)
+    todobench_add_ui_test(test_onboarding native/tests/test_onboarding.cpp)
+    todobench_add_ui_test(test_task_schedule_editor native/tests/test_task_schedule_editor.cpp)
+    todobench_add_ui_test(test_task_presentation native/tests/test_task_presentation.cpp)
+    todobench_add_ui_test(test_mdbase_wizard native/tests/test_mdbase_wizard.cpp)
+    todobench_add_ui_test(test_main_window native/tests/test_main_window.cpp)
 endif()
 
 include(GNUInstallDirs)
@@ -397,25 +474,6 @@ install(TARGETS TodoBench
     RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
     BUNDLE DESTINATION .
 )
-install(DIRECTORY docs/ DESTINATION ${CMAKE_INSTALL_DATADIR}/doc/TodoBench OPTIONAL)
-install(FILES LICENSE README.md packaging/THIRD_PARTY_NOTICES.md
-    DESTINATION ${CMAKE_INSTALL_DATADIR}/doc/TodoBench)
-install(FILES packaging/linux/todobench.desktop
-    DESTINATION ${CMAKE_INSTALL_DATADIR}/applications RENAME com.todobench.TodoBench.desktop)
-install(FILES packaging/linux/todobench.svg
-    DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps)
-install(FILES packaging/linux/com.todobench.TodoBench.metainfo.xml
-    DESTINATION ${CMAKE_INSTALL_DATADIR}/metainfo RENAME com.todobench.TodoBench.appdata.xml)
-
-option(TODOBENCH_BUNDLE_RUNTIME "Bundle Qt runtime files next to the application" OFF)
-if(TODOBENCH_BUNDLE_RUNTIME)
-    qt_generate_deploy_app_script(
-        TARGET TodoBench
-        OUTPUT_SCRIPT todobench_deploy_script
-        NO_UNSUPPORTED_PLATFORM_ERROR
-    )
-    install(SCRIPT ${todobench_deploy_script})
-endif()
 
 if(WIN32)
     configure_file(packaging/windows/todobench.rc.in ${CMAKE_CURRENT_BINARY_DIR}/todobench.rc @ONLY)
@@ -429,8 +487,16 @@ elseif(APPLE)
         MACOSX_BUNDLE_BUNDLE_VERSION ${PROJECT_VERSION}
         MACOSX_BUNDLE_SHORT_VERSION_STRING ${PROJECT_VERSION})
 endif()
+install(DIRECTORY docs/ DESTINATION ${CMAKE_INSTALL_DATADIR}/doc/TodoBench OPTIONAL)
+install(FILES LICENSE README.md packaging/THIRD_PARTY_NOTICES.md
+    DESTINATION ${CMAKE_INSTALL_DATADIR}/doc/TodoBench)
+install(FILES packaging/linux/todobench.desktop
+    DESTINATION ${CMAKE_INSTALL_DATADIR}/applications RENAME com.todobench.TodoBench.desktop)
+install(FILES packaging/linux/todobench.svg
+    DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps)
+install(FILES packaging/linux/com.todobench.TodoBench.metainfo.xml
+    DESTINATION ${CMAKE_INSTALL_DATADIR}/metainfo RENAME com.todobench.TodoBench.appdata.xml)
 install(DIRECTORY native/resources/icons/lucide/ DESTINATION ${CMAKE_INSTALL_DATADIR}/doc/TodoBench/lucide)
-
 install(DIRECTORY packaging/licenses/ DESTINATION ${CMAKE_INSTALL_DATADIR}/doc/TodoBench/licenses)
 
 # Let CMake merge the application manifest through its native manifest tool.

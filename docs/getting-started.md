@@ -1,6 +1,6 @@
 # Getting started with TodoBench
 
-[Download TodoBench](https://alex9001.github.io/TodoBench/#download) · [Installation help](packaging.md) · [Back to the overview](../README.md)
+[Download TodoBench](https://masterhej.github.io/TodoBench/#download) · [Installation help](packaging.md) · [Back to the overview](../README.md)
 
 ## First launch and sample workspaces
 

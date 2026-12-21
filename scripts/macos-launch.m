@@ -14,7 +14,6 @@ int main(int argc, const char* argv[]) {
         NSMutableArray<NSString*>* arguments = [NSMutableArray array];
         for (int i = 3; i < argc; ++i) [arguments addObject:[NSString stringWithUTF8String:argv[i]]];
         config.arguments = arguments;
-        config.environment = @{ @"QT_QPA_PLATFORM": @"cocoa" };
         __block BOOL finished = NO;
         __block int status = 1;
         NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:argv[1]]];
@@ -22,7 +21,8 @@ int main(int argc, const char* argv[]) {
         [[NSWorkspace sharedWorkspace] openApplicationAtURL:url configuration:config completionHandler:^(NSRunningApplication* app, NSError* error) {
             if (error) fprintf(stderr, "%s\n", error.description.UTF8String);
             else {
-                NSString* pid = [NSString stringWithFormat:@"%d", app.processIdentifier];
+                int launchedPid = app.processIdentifier;
+                NSString* pid = [NSString stringWithFormat:@"%d", launchedPid > 0 ? launchedPid : 0];
                 status = [pid writeToFile:pidPath atomically:YES encoding:NSUTF8StringEncoding error:nil] ? 0 : 1;
             }
             finished = YES;

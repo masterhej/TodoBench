@@ -5,10 +5,14 @@
 #include "storage/mdbase_import.h"
 
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
 namespace todobench::mdbase_transfer {
+
+// Shared by record allocation and synthetic projects.
+std::string deterministic_uuid(std::string_view seed);
 
 // Validates project/task graph invariants for a preview that has native ids + project/parent choices resolved.
 // Produces blocking diagnostics for: duplicate-native-id collisions (should not happen after allocation),

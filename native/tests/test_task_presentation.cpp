@@ -1,29 +1,61 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include "tb_test.h"
 #include "app/task_presentation.h"
-
-#include <QApplication>
-#include <QContextMenuEvent>
-#include <QDir>
-#include <QSignalSpy>
-#include <QSignalBlocker>
-#include <QStandardItemModel>
-#include <QTest>
-#include <QHeaderView>
-#include <QIcon>
-#include <QImage>
-#include <QPixmap>
-#include <QtAlgorithms>
+#include <nuski/agent/test_harness.h>
+#include <nuski/ui/controls.h>
+#include <nuski/ui/text_controls.h>
+#include <cstdlib>
+#include <fstream>
+#include <nuski/gfx/image.h>
 
 using namespace todobench;
+namespace ui = nuski::ui;
+using nuski::agent::AgentHarness;
 
+static nuski::gfx::FontFace load_test_font() {
+    auto font = nuski::gfx::defaultSystemFont();
+    TB_VERIFY(font);
+    return nuski::gfx::FontFace::loadFile(font->path, font->face_index).value();
+}
+
+using nuski::gfx::Image;
+static Image straight_image(const nuski::gfx::SoftwareBackend& frame) {
+    auto bytes = frame.pixels();
+    Image result{frame.width(), frame.height(), {bytes.begin(), bytes.end()}};
+    auto& pixels = result.pixels;
+    for (size_t i = 0; i < pixels.size(); i += 4) {
+        if (frame.format() == nuski::gfx::FramebufferFormat::BGRA8)
+            std::swap(pixels[i], pixels[i + 2]);
+        unsigned alpha = pixels[i + 3];
+        for (unsigned c = 0; c < 3; ++c)
+            pixels[i + c] = alpha ? std::min(255u, (pixels[i + c] * 255u + alpha / 2) / alpha) : 0;
+    }
+    return result;
+}
+static void screenshot(AgentHarness& host, const std::string& name) {
+    TB_VERIFY(host.settle());
+    const char* folder = std::getenv("TODOBENCH_PRESENTATION_SCREENSHOTS");
+    if (!folder || !*folder)
+        return;
+    std::filesystem::create_directories(folder);
+    auto data = nuski::gfx::encodePng(straight_image(host.bridge().pixels()));
+    TB_VERIFY(!data.empty());
+    std::ofstream out(std::filesystem::path(folder) / name, std::ios::binary);
+    TB_VERIFY(out.write(reinterpret_cast<const char*>(data.data()), data.size()));
+}
+
+using namespace nuski::window;
+using nuski::gfx::RectF;
 namespace {
 WorkspaceSnapshot snapshot_with_tasks() {
     WorkspaceSnapshot snapshot;
-    snapshot.projects.emplace("work", ProjectRecord{.id = "work", .display_name = "Work"});
+    snapshot.projects["work"].id = "work";
+    snapshot.projects["work"].display_name = "Work";
     TaskRecord parent;
     parent.id = "parent";
     parent.project_id = "work";
-    parent.title = "A deliberately long task title that must wrap without letting its metadata take title space";
+    parent.title =
+        "A deliberately long task title that must wrap without letting its metadata take title space";
     parent.status = TaskStatus::InProgress;
     parent.priority = Priority::High;
     parent.tags = {"release", "desktop"};
@@ -46,15 +78,18 @@ struct DenseTree {
 
 DenseTree dense_tree() {
     DenseTree result;
-    result.snapshot.projects.emplace("work", ProjectRecord{.id = "work", .display_name = "Work"});
+    result.snapshot.projects["work"].id = "work";
+    result.snapshot.projects["work"].display_name = "Work";
     TaskRecord root;
     root.id = "deep-0";
     root.project_id = "work";
-    root.title = "A long title that must wrap cleanly while a large amount of secondary information stays below it";
+    root.title =
+        "A long title that must wrap cleanly while a large amount of secondary information stays below it";
     root.status = TaskStatus::InProgress;
     root.priority = Priority::Urgent;
     root.due_yaml = "2026-09-12";
-    for (int index = 0; index < 40; ++index) root.tags.push_back("tag" + std::to_string(index));
+    for (int index = 0; index < 40; ++index)
+        root.tags.push_back("tag" + std::to_string(index));
     result.snapshot.tasks.emplace(root.id, root);
     result.branch.push_back(root);
     for (int depth = 1; depth <= 8; ++depth) {
@@ -62,7 +97,8 @@ DenseTree dense_tree() {
         child.id = "deep-" + std::to_string(depth);
         child.project_id = "work";
         child.parent_id = result.branch.back().id;
-        child.title = "Nested task " + std::to_string(depth) + " remains reachable after resizing and changing layouts";
+        child.title =
+            "Nested task " + std::to_string(depth) + " remains reachable after resizing and changing layouts";
         child.status = depth == 8 ? TaskStatus::Waiting : TaskStatus::Todo;
         result.snapshot.tasks.emplace(child.id, child);
         result.branch.push_back(child);
@@ -70,410 +106,297 @@ DenseTree dense_tree() {
     return result;
 }
 
-QModelIndex append_dense_tree(QStandardItemModel& model, const DenseTree& tree, const Settings& settings) {
-    auto row = make_task_row(tree.branch.front(), settings, tree.snapshot);
-    QStandardItem* parent = row.front();
-    model.appendRow(row);
-    for (size_t depth = 1; depth < tree.branch.size(); ++depth) {
-        const auto child_row = make_task_row(tree.branch[depth], settings, tree.snapshot);
-        parent->appendRow(child_row);
-        parent = child_row.front();
+struct Tree {
+    WorkspaceSnapshot snapshot = snapshot_with_tasks();
+    AgentHarness host;
+    TaskTreeView& view;
+    tb::test::SignalRecorder<std::string> completed, details;
+    tb::test::SignalRecorder<std::string, RectF> menus;
+    nuski::ScopedConnection complete = completed.connect(view.completionRequested);
+    nuski::ScopedConnection detail = details.connect(view.detailsRequested);
+    nuski::ScopedConnection menu = menus.connect(view.menuRequested);
+    explicit Tree(unsigned width = 440, unsigned height = 240)
+        : host(std::make_unique<TaskTreeView>(), load_test_font(), width, height),
+          view(dynamic_cast<TaskTreeView&>(host.root())) {
+        reload();
+        TB_VERIFY(host.settle());
     }
-    auto deepest = model.index(0, 0);
-    for (int depth = 1; depth <= 8; ++depth) deepest = model.index(0, 0, deepest);
-    return deepest;
-}
-
-bool row_actions_reachable(TaskTreeView& view, const QModelIndex& root) {
-    view.scrollTo(root, QAbstractItemView::PositionAtTop);
-    QApplication::processEvents();
-    const auto rect = view.visualRect(root);
-    if (!rect.isValid()) return false;
-    QTest::mouseClick(view.viewport(), Qt::LeftButton, {}, QPoint(rect.left() + 13, rect.center().y()));
-    QTest::mouseClick(view.viewport(), Qt::LeftButton, {}, QPoint(rect.right() - 15, rect.center().y()));
-    return true;
-}
-
-bool deepest_row_reachable_after_resizes(TaskTreeView& view, const QModelIndex& deepest) {
-    for (const int width : {520, 360}) {
-        view.resize(width, 240);
-        QApplication::processEvents();
-        if (view.columnWidth(0) < view.viewport()->width() - 2) return false;
-        view.scrollTo(deepest, QAbstractItemView::PositionAtCenter);
-        QApplication::processEvents();
-        if (!view.visualRect(deepest).intersects(view.viewport()->rect())) return false;
+    void reload(const Settings& settings = {}) {
+        view.set_tree({&snapshot.tasks.at("parent")}, {{"parent", {&snapshot.tasks.at("child")}}}, settings,
+                      snapshot);
     }
-    return true;
-}
-
-bool deep_hierarchy_is_intact(const QStandardItemModel& model, const QModelIndex& root) {
-    auto index = root;
-    for (int depth = 0; depth < 8; ++depth) {
-        if (model.rowCount(index) != 1) return false;
-        index = model.index(0, 0, index);
+    void click(RectF rect, uint8_t count = 1) {
+        auto& ctx = host.context();
+        PointerButtonEvent event{
+            rect.x + rect.width / 2, rect.y + rect.height / 2, MouseButton::Left, true, 0, count};
+        TB_VERIFY(view.onPointer(event, ctx));
+        event.pressed = false;
+        view.onPointer(event, ctx);
     }
-    return index.data(TaskIdRole).toString() == "deep-8";
-}
-
-bool save_presentation_screenshot(TaskTreeView& view, const QString& directory, const QString& filename) {
-    return directory.isEmpty() || (QDir().mkpath(directory) && view.grab().save(directory + "/" + filename));
-}
-
-bool all_true(const std::initializer_list<bool> values) {
-    return std::all_of(values.begin(), values.end(), [](const bool value) { return value; });
-}
-
-bool contains_vivid_icon(const QImage& image) {
-    for (int y = 0; y < image.height(); ++y) {
-        for (int x = 0; x < image.width(); ++x) {
-            const auto pixel = image.pixelColor(x, y);
-            if (pixel.red() > 240 && pixel.green() < 30 && pixel.blue() > 240) return true;
-        }
+    void key(Key key, uint8_t mods = 0) { view.onKey({key, 0, true, false, mods, {}}, host.context()); }
+    void actions() {
+        view.scroll_to(0, 0);
+        click(view.completion_rect(0));
+        click(view.menu_rect(0));
+    }
+};
+bool magenta(const Image& image) {
+    for (size_t i = 0; i < image.pixels.size(); i += 4) {
+        if (image.pixels[i] > 240 && image.pixels[i + 1] < 30 && image.pixels[i + 2] > 240 &&
+            image.pixels[i + 3] > 240)
+            return true;
     }
     return false;
 }
+} // namespace
+TB_TEST(rowsKeepTaskIdentityAndContentFirstMetadata) {
+    Tree t;
+    t.view.set_tree({&t.snapshot.tasks.at("parent")}, {}, {}, t.snapshot, "work");
+    const auto& row = t.view.visible_rows().at(0);
+    TB_COMPARE(TaskTreeView::kColumnCount, 6);
+    TB_COMPARE(row.task_id, "parent");
+    TB_COMPARE(row.progress.total, 1);
+    TB_VERIFY(row.metadata_line.find("Status: In progress") != std::string::npos);
+    TB_VERIFY(row.metadata_line.find("Priority: High") != std::string::npos);
+    TB_VERIFY(row.metadata_line.find("Project: Work") == std::string::npos);
+    TB_VERIFY(row.accessible_name.find("In progress") != std::string::npos);
 }
-
-class TaskPresentationTest final : public QObject {
-    Q_OBJECT
-private slots:
-    void rowsKeepTaskIdentityAndContentFirstMetadata();
-    void projectIconsRenderInBothLayouts_data();
-    void projectIconsRenderInBothLayouts();
-    void listHasSeparateCompletionAndMenuTargets();
-    void keyboardRequestsDetailsWithoutChangingExpansion();
-    void tableKeepsSelectionAndCanHideMetadata();
-    void narrowListStretchesTitleAndKeepsActionsSeparate();
-    void selectionRefreshUsesFreshActionIndex();
-    void cancelledSelectionDoesNotInvokeActions();
-    void dragHandlerIsPreservedInBothLayouts();
-    void denseDeepTreeStaysReachableAcrossLayoutsAndResizes();
-    void taskMenusKeepSelection_data();
-    void taskMenusKeepSelection();
-    void cachedProgressCountsHiddenChildrenAndRefreshes();
-};
-
-void TaskPresentationTest::projectIconsRenderInBothLayouts_data() {
-    QTest::addColumn<QString>("layout");
-    QTest::newRow("list") << QString("list");
-    QTest::newRow("table") << QString("table");
-}
-
-void TaskPresentationTest::projectIconsRenderInBothLayouts() {
-    QFETCH(QString, layout);
-    const auto snapshot = snapshot_with_tasks();
+TB_TEST(projectIconsRenderInBothLayouts) {
+    tb::test::TempDir temp;
+    auto path = temp.path() / "icon.png";
+    Image icon{16, 16, std::vector<uint8_t>(16 * 16 * 4, 255)};
+    for (size_t i = 1; i < icon.pixels.size(); i += 4)
+        icon.pixels[i] = 0;
+    auto data = nuski::gfx::encodePng(icon);
+    TB_VERIFY(!data.empty());
+    TB_VERIFY(
+        std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(data.data()), data.size()));
     Settings settings;
-    QStandardItemModel model;
-    const auto row = make_task_row(snapshot.tasks.at("parent"), settings, snapshot);
-    QPixmap vivid_icon(16, 16);
-    vivid_icon.fill(QColor("#ff00ff"));
-    row.front()->setIcon(QIcon(vivid_icon));
-    model.appendRow(row);
-    TaskTreeView view;
-    view.setModel(&model);
-    view.set_layout(layout);
-    view.resize(520, 180);
-    view.show();
-    QApplication::processEvents();
-    QVERIFY(contains_vivid_icon(view.viewport()->grab().toImage()));
+    settings.project_icons["work"] = path.string();
+    Tree t(520, 180);
+    t.reload(settings);
+    for (auto layout : {"list", "table"}) {
+        t.view.set_layout(layout);
+        TB_VERIFY(t.host.settle());
+        TB_VERIFY2(magenta(straight_image(t.host.bridge().pixels())), layout);
+    }
 }
-
-void TaskPresentationTest::rowsKeepTaskIdentityAndContentFirstMetadata() {
-    const auto snapshot = snapshot_with_tasks();
-    Settings settings;
-    const auto row = make_task_row(snapshot.tasks.at("parent"), settings, snapshot, "work");
-    QCOMPARE(row.size(), 6);
-    QCOMPARE(row.front()->data(TaskIdRole).toString(), QString("parent"));
-    QCOMPARE(row.front()->data(TaskProgressRole).toMap().value("total").toInt(), 1);
-    QVERIFY(row.front()->data(TaskMetadataRole).toString().contains("Status: In progress"));
-    QVERIFY(row.front()->data(TaskMetadataRole).toString().contains("Priority: High"));
-    QVERIFY(!row.front()->data(TaskMetadataRole).toString().contains("Project: Work"));
-    QVERIFY(row.front()->data(Qt::AccessibleTextRole).toString().contains("In progress"));
-    qDeleteAll(row);
+TB_TEST(listHasSeparateCompletionAndMenuTargets) {
+    Tree t;
+    TB_VERIFY(t.view.row_bounds(0).height > 34);
+    t.actions();
+    TB_COMPARE(t.completed.count(), 1u);
+    TB_COMPARE(t.menus.count(), 1u);
+    TB_COMPARE(std::get<0>(t.completed.at(0)), "parent");
+    TB_COMPARE(std::get<0>(t.menus.at(0)), "parent");
 }
-
-void TaskPresentationTest::listHasSeparateCompletionAndMenuTargets() {
-    const auto snapshot = snapshot_with_tasks();
-    Settings settings;
-    QStandardItemModel model;
-    model.appendRow(make_task_row(snapshot.tasks.at("parent"), settings, snapshot));
-    TaskTreeView view;
-    view.setModel(&model);
-    view.resize(440, 180);
-    view.show();
-    QApplication::processEvents();
-    const auto index = model.index(0, 0);
-    const auto rect = view.visualRect(index);
-    QVERIFY(rect.height() > 34);
-    QSignalSpy completion(&view, &TaskTreeView::completionRequested);
-    QSignalSpy menu(&view, &TaskTreeView::menuRequested);
-    QTest::mouseClick(view.viewport(), Qt::LeftButton, {}, QPoint(rect.left() + 13, rect.center().y()));
-    QCOMPARE(completion.count(), 1);
-    QTest::mouseClick(view.viewport(), Qt::LeftButton, {}, QPoint(rect.right() - 15, rect.center().y()));
-    QCOMPARE(menu.count(), 1);
+TB_TEST(keyboardRequestsDetailsWithoutChangingExpansion) {
+    Tree t;
+    t.view.set_current_task_id("parent");
+    t.key(Key::Return);
+    TB_COMPARE(t.details.count(), 1u);
+    TB_VERIFY(t.view.is_expanded("parent"));
+    t.view.set_completion_key_enabled(false);
+    t.key(Key::Space);
+    TB_VERIFY(t.completed.empty());
+    t.view.set_completion_key_enabled(true);
+    t.key(Key::Space);
+    TB_COMPARE(t.completed.count(), 1u);
 }
-
-void TaskPresentationTest::keyboardRequestsDetailsWithoutChangingExpansion() {
-    const auto snapshot = snapshot_with_tasks();
-    Settings settings;
-    QStandardItemModel model;
-    const auto row = make_task_row(snapshot.tasks.at("parent"), settings, snapshot);
-    row.front()->appendRow(make_task_row(snapshot.tasks.at("child"), settings, snapshot));
-    model.appendRow(row);
-    TaskTreeView view;
-    view.setModel(&model);
-    view.resize(440, 220);
-    view.expand(model.index(0, 0));
-    view.setCurrentIndex(model.index(0, 0));
-    view.show();
-    QApplication::processEvents();
-    QSignalSpy details(&view, &TaskTreeView::detailsRequested);
-    QTest::keyClick(&view, Qt::Key_Return);
-    QCOMPARE(details.count(), 1);
-    QVERIFY(view.isExpanded(model.index(0, 0)));
-    QSignalSpy completion(&view, &TaskTreeView::completionRequested);
-    view.set_completion_key_enabled(false);
-    QTest::keyClick(&view, Qt::Key_Space);
-    QCOMPARE(completion.count(), 0);
-    view.set_completion_key_enabled(true);
-    QTest::keyClick(&view, Qt::Key_Space);
-    QCOMPARE(completion.count(), 1);
+TB_TEST(tableKeepsSelectionAndCanHideMetadata) {
+    Tree t;
+    t.view.set_current_task_id("parent");
+    t.view.set_layout("table", {4, 5});
+    TB_COMPARE(t.view.layout(), "table");
+    TB_COMPARE(t.view.current_task_id(), "parent");
+    TB_COMPARE(t.view.hidden_columns(), (std::vector<int>{4, 5}));
+    TB_VERIFY(t.view.column_width(0) >= 280);
+    t.view.set_layout("list");
+    TB_COMPARE(t.view.layout(), "list");
+    TB_COMPARE(t.view.current_task_id(), "parent");
+    TB_COMPARE(t.view.max_scroll_x(), 0.f);
 }
-
-void TaskPresentationTest::tableKeepsSelectionAndCanHideMetadata() {
-    const auto snapshot = snapshot_with_tasks();
-    Settings settings;
-    QStandardItemModel model;
-    model.setHorizontalHeaderLabels({"Task", "State", "Priority", "Due", "Tags", "Project"});
-    model.appendRow(make_task_row(snapshot.tasks.at("parent"), settings, snapshot));
-    TaskTreeView view;
-    view.setModel(&model);
-    view.setCurrentIndex(model.index(0, 0));
-    view.set_layout("table", {4, 5});
-    QCOMPARE(view.layout(), QString("table"));
-    QCOMPARE(view.currentIndex().data(TaskIdRole).toString(), QString("parent"));
-    QVERIFY(!view.isColumnHidden(0));
-    QVERIFY(view.isColumnHidden(4));
-    QVERIFY(view.header()->sectionSize(0) >= 280);
-    view.set_layout("list");
-    QCOMPARE(view.currentIndex().data(TaskIdRole).toString(), QString("parent"));
-    QVERIFY(view.isColumnHidden(1));
+TB_TEST(narrowListStretchesTitleAndKeepsActionsSeparate) {
+    Tree t(300, 180);
+    TB_COMPARE(t.view.row_bounds(0).width, 300.f);
+    TB_VERIFY(t.view.row_bounds(0).height > 34);
+    t.click(t.view.completion_rect(0), 2);
+    t.click(t.view.menu_rect(0), 2);
+    TB_VERIFY(t.details.empty());
+    t.view.set_layout("table");
+    t.click(t.view.completion_rect(0));
+    TB_COMPARE(t.completed.count(), 1u);
+    t.view.set_column_width(0, 100);
+    TB_COMPARE(t.view.column_width(0), 280.f);
 }
-
-void TaskPresentationTest::narrowListStretchesTitleAndKeepsActionsSeparate() {
-    const auto snapshot = snapshot_with_tasks();
-    Settings settings;
-    QStandardItemModel model;
-    model.appendRow(make_task_row(snapshot.tasks.at("parent"), settings, snapshot));
-    TaskTreeView view;
-    view.setModel(&model);
-    view.resize(300, 180);
-    view.show();
-    QApplication::processEvents();
-    const auto index = model.index(0, 0);
-    const auto rect = view.visualRect(index);
-    QVERIFY(view.columnWidth(0) >= view.viewport()->width() - 2);
-    QVERIFY(rect.height() > 34);
-    QSignalSpy details(&view, &TaskTreeView::detailsRequested);
-    QTest::mouseDClick(view.viewport(), Qt::LeftButton, {}, QPoint(rect.left() + 13, rect.center().y()));
-    QCOMPARE(details.count(), 0);
-    QTest::mouseDClick(view.viewport(), Qt::LeftButton, {}, QPoint(rect.right() - 15, rect.center().y()));
-    QCOMPARE(details.count(), 0);
-    view.set_layout("table");
-    QApplication::processEvents();
-    const auto table_rect = view.visualRect(index);
-    QSignalSpy completion(&view, &TaskTreeView::completionRequested);
-    QTest::mouseClick(view.viewport(), Qt::LeftButton, {}, QPoint(table_rect.left() + 13, table_rect.center().y()));
-    QCOMPARE(completion.count(), 1);
-    view.header()->resizeSection(0, 100);
-    QCOMPARE(view.header()->sectionSize(0), 280);
-}
-
-void TaskPresentationTest::selectionRefreshUsesFreshActionIndex() {
-    const auto snapshot = snapshot_with_tasks();
-    Settings settings;
-    QStandardItemModel model;
-    model.appendRow(make_task_row(snapshot.tasks.at("parent"), settings, snapshot));
-    TaskTreeView view;
-    view.setModel(&model);
-    view.resize(420, 180);
-    view.show();
-    QApplication::processEvents();
+TB_TEST(selectionRefreshUsesFreshActionIndex) {
+    Tree t;
     bool refreshed = false;
-    connect(view.selectionModel(), &QItemSelectionModel::currentChanged, &view, [&] {
-        if (refreshed) return;
-        refreshed = true;
-        model.clear();
-        model.appendRow(make_task_row(snapshot.tasks.at("parent"), settings, snapshot));
+    auto slot = t.view.selectionChanged.connect([&] {
+        if (std::exchange(refreshed, true))
+            return;
+        t.reload();
     });
-    QSignalSpy completion(&view, &TaskTreeView::completionRequested);
-    const auto rect = view.visualRect(model.index(0, 0));
-    QTest::mouseClick(view.viewport(), Qt::LeftButton, {}, QPoint(rect.left() + 13, rect.center().y()));
-    QCOMPARE(completion.count(), 1);
-    QCOMPARE(completion.first().first().value<QModelIndex>().data(TaskIdRole).toString(), QString("parent"));
+    t.click(t.view.completion_rect(0));
+    TB_VERIFY(refreshed);
+    TB_COMPARE(t.completed.count(), 1u);
+    TB_COMPARE(std::get<0>(t.completed.at(0)), "parent");
 }
-
-void TaskPresentationTest::cancelledSelectionDoesNotInvokeActions() {
-    const auto snapshot = snapshot_with_tasks();
-    QStandardItemModel model;
-    model.appendRow(make_task_row(snapshot.tasks.at("parent"), Settings{}, snapshot));
-    model.appendRow(make_task_row(snapshot.tasks.at("child"), Settings{}, snapshot));
-    TaskTreeView view;
-    view.setModel(&model);
-    view.setCurrentIndex(model.index(0, 0));
-    view.resize(420, 220);
-    view.show();
-    connect(view.selectionModel(), &QItemSelectionModel::currentChanged, &view, [&] {
-        QSignalBlocker blocker(view.selectionModel());
-        view.setCurrentIndex(model.index(0, 0));
+TB_TEST(cancelledSelectionDoesNotInvokeActions) {
+    Tree t;
+    t.view.set_current_task_id("parent");
+    auto slot = t.view.selectionChanged.connect([&] {
+        if (t.view.current_task_id() != "parent")
+            t.view.set_current_task_id("parent");
     });
-    QSignalSpy completion(&view, &TaskTreeView::completionRequested);
-    QSignalSpy menu(&view, &TaskTreeView::menuRequested);
-    QSignalSpy details(&view, &TaskTreeView::detailsRequested);
-    for (const auto* layout : {"list", "table"}) {
-        view.set_layout(layout);
-        QApplication::processEvents();
-        const auto rect = view.visualRect(model.index(1, 0));
-        QTest::mouseClick(view.viewport(), Qt::LeftButton, {}, QPoint(rect.left() + 13, rect.center().y()));
-        QTest::mouseClick(view.viewport(), Qt::LeftButton, {}, QPoint(rect.right() - 15, rect.center().y()));
-        QTest::mouseDClick(view.viewport(), Qt::LeftButton, {}, QPoint(rect.left() + 70, rect.center().y()));
+    for (auto layout : {"list", "table"}) {
+        t.view.set_layout(layout);
+        TB_VERIFY(t.host.settle());
+        t.click(t.view.completion_rect(1));
+        t.click(t.view.menu_rect(1));
+        t.click(t.view.row_bounds(1).intersected(t.view.bounds), 2);
     }
-    QCOMPARE(completion.count(), 0);
-    QCOMPARE(menu.count(), 0);
-    QCOMPARE(details.count(), 0);
-    QCOMPARE(view.currentIndex().data(TaskIdRole).toString(), QString("parent"));
+    TB_COMPARE(t.view.current_task_id(), "parent");
+    TB_VERIFY(t.completed.empty());
+    TB_VERIFY(t.menus.empty());
+    TB_VERIFY(t.details.empty());
 }
-
-void TaskPresentationTest::dragHandlerIsPreservedInBothLayouts() {
-    const auto snapshot = snapshot_with_tasks();
-    Settings settings;
-    QStandardItemModel model;
-    model.appendRow(make_task_row(snapshot.tasks.at("parent"), settings, snapshot));
-    model.appendRow(make_task_row(snapshot.tasks.at("child"), settings, snapshot));
-    TaskTreeView view;
-    view.setModel(&model);
-    int calls = 0;
-    QString source;
-    QString target;
-    view.drop_handler = [&](const QModelIndex& from, const QModelIndex& to, const int position) {
-        ++calls;
-        source = from.data(TaskIdRole).toString();
-        target = to.data(TaskIdRole).toString();
-        return position == 2;
+TB_TEST(dragHandlerIsPreservedInBothLayouts) {
+    Tree t;
+    tb::test::SignalRecorder<std::string, std::string> drops;
+    t.view.drop_handler = [&](const auto& from, const auto& to, DropPosition pos) {
+        drops.record(from, to);
+        return pos == DropPosition::BelowItem;
     };
-    const auto from = model.index(0, 0);
-    const auto to = model.index(1, 0);
-    view.set_layout("list");
-    QVERIFY(view.drop_handler(from, to, 2));
-    view.set_layout("table", {4});
-    QVERIFY(view.drop_handler(from, to, 2));
-    QCOMPARE(calls, 2);
-    QCOMPARE(source, QString("parent"));
-    QCOMPARE(target, QString("child"));
-}
-
-void TaskPresentationTest::denseDeepTreeStaysReachableAcrossLayoutsAndResizes() {
-    const auto tree = dense_tree();
-    Settings settings;
-    QStandardItemModel model;
-    const auto deepest = append_dense_tree(model, tree, settings);
-    TaskTreeView view;
-    view.setModel(&model);
-    view.resize(360, 240);
-    view.show();
-    view.expandAll();
-    QApplication::processEvents();
-    const auto root_index = model.index(0, 0);
-    const int title_column_width = view.columnWidth(0);
-    const bool list_dimensions = view.visualRect(root_index).height() > 40
-        && title_column_width >= view.viewport()->width() - 2;
-    const auto root_metadata = root_index.data(TaskMetadataRole);
-    model.itemFromIndex(root_index)->setData(QString{}, TaskMetadataRole);
-    view.doItemsLayout();
-    const bool metadata_keeps_width = view.columnWidth(0) == title_column_width;
-    model.itemFromIndex(root_index)->setData(root_metadata, TaskMetadataRole);
-    QSignalSpy completion(&view, &TaskTreeView::completionRequested);
-    QSignalSpy menu(&view, &TaskTreeView::menuRequested);
-    const auto screenshots = qEnvironmentVariable("TODOBENCH_PRESENTATION_SCREENSHOTS");
-    const bool list_actions = row_actions_reachable(view, root_index);
-    const bool list_resizes = deepest_row_reachable_after_resizes(view, deepest);
-    const bool list_screenshot = save_presentation_screenshot(view, screenshots, "deep-list.png");
-    view.set_layout("table", {4, 5});
-    view.expandAll();
-    view.resize(360, 240);
-    QApplication::processEvents();
-    view.scrollTo(deepest, QAbstractItemView::PositionAtCenter);
-    QApplication::processEvents();
-    const bool table_is_valid = view.header()->sectionSize(0) >= 280 && deep_hierarchy_is_intact(model, root_index)
-        && view.visualRect(deepest).intersects(view.viewport()->rect());
-    const bool table_actions = row_actions_reachable(view, root_index);
-    const bool table_screenshot = save_presentation_screenshot(view, screenshots, "deep-table.png");
-    QVERIFY(all_true({deepest.isValid(), root_index.data(TaskMetadataRole).toString().startsWith("Subtasks: 0/1"),
-        root_index.data(TaskMetadataRole).toString().contains("#tag39"), list_dimensions, metadata_keeps_width, list_actions,
-        list_resizes, list_screenshot, table_is_valid, table_actions, table_screenshot, completion.count() == 2, menu.count() == 2}));
-}
-
-void TaskPresentationTest::taskMenusKeepSelection_data() {
-    QTest::addColumn<QString>("layout");
-    QTest::addColumn<bool>("keyboard");
-    for (const auto* layout : {"list", "table"}) {
-        QTest::newRow(qPrintable(QString(layout) + "-keyboard")) << QString(layout) << true;
-        QTest::newRow(qPrintable(QString(layout) + "-row-menu")) << QString(layout) << false;
+    for (auto layout : {"list", "table"}) {
+        t.view.set_layout(layout, {4});
+        auto& rows = t.view.visible_rows();
+        TB_VERIFY(t.view.drop_handler(rows.at(0).task_id, rows.at(1).task_id, DropPosition::BelowItem));
     }
+    TB_COMPARE(drops.count(), 2u);
+    TB_COMPARE(std::get<0>(drops.at(1)), "parent");
+    TB_COMPARE(std::get<1>(drops.at(1)), "child");
 }
-
-void TaskPresentationTest::taskMenusKeepSelection() {
-    QFETCH(QString, layout);
-    QFETCH(bool, keyboard);
-    const auto snapshot = snapshot_with_tasks();
-    QStandardItemModel model;
-    model.appendRow(make_task_row(snapshot.tasks.at("parent"), Settings{}, snapshot));
-    model.appendRow(make_task_row(snapshot.tasks.at("child"), Settings{}, snapshot));
-    TaskTreeView view;
-    view.setModel(&model);
-    view.set_layout(layout);
-    view.setSelectionMode(QAbstractItemView::ExtendedSelection);
-    view.resize(480, 240);
-    view.show();
-    view.setCurrentIndex(model.index(0, 0));
-    view.selectAll();
-    QApplication::processEvents();
-    QSignalSpy menu(&view, &TaskTreeView::menuRequested);
-    // A keyboard context-menu event can carry a position over another row.
-    const auto other = view.visualRect(model.index(1, 0));
-    if (keyboard) {
-        QContextMenuEvent event(QContextMenuEvent::Keyboard, other.center(),
-                               view.viewport()->mapToGlobal(other.center()));
-        QApplication::sendEvent(view.viewport(), &event);
-    } else {
-        QTest::mouseClick(view.viewport(), Qt::LeftButton, {}, QPoint(other.right() - 15, other.center().y()));
+static void resize_and_reveal(Tree& t, int width) {
+    t.host.call("view.configure", {{"width", width}, {"height", 240}});
+    TB_VERIFY(t.host.settle());
+    TB_COMPARE(t.view.bounds.width, static_cast<float>(width));
+    t.view.scroll_to(0, t.view.max_scroll_y());
+    TB_VERIFY(t.host.settle());
+    t.view.scroll_to(0, t.view.max_scroll_y());
+    TB_COMPARE(t.view.visible_row_range().second, 9u);
+    TB_VERIFY(!t.view.row_bounds(8).intersected(t.view.bounds).empty());
+}
+TB_TEST(denseDeepTreeStaysReachableAcrossLayoutsAndResizes) {
+    auto dense = dense_tree();
+    Tree t(360, 240);
+    std::unordered_map<std::string, std::vector<const TaskRecord*>> children;
+    for (size_t i = 1; i < dense.branch.size(); ++i)
+        children[dense.branch[i].parent_id].push_back(&dense.branch[i]);
+    t.view.set_tree({&dense.branch.front()}, children, {}, dense.snapshot);
+    TB_VERIFY(t.host.settle());
+    auto rows = t.view.visible_rows();
+    TB_VERIFY(rows.front().metadata_line.starts_with("Subtasks: 0/1"));
+    TB_VERIFY(rows.front().metadata_line.find("#tag39") != std::string::npos);
+    TB_VERIFY(t.view.row_bounds(0).height > 40);
+    auto width = t.view.row_bounds(0).width;
+    TB_COMPARE(width, 360.f);
+    rows.front().metadata_line.clear();
+    t.view.set_rows(rows);
+    TB_COMPARE(t.view.row_bounds(0).width, width);
+    t.view.set_tree({&dense.branch.front()}, children, {}, dense.snapshot);
+    for (std::string layout : {"list", "table"}) {
+        t.view.set_layout(layout, {4, 5});
+        t.view.expand_all();
+        if (layout == "table")
+            TB_VERIFY(t.view.column_width(0) >= 280);
+        TB_COMPARE(t.view.visible_rows().at(8).depth, 8);
+        TB_COMPARE(t.view.visible_rows().at(8).task_id, "deep-8");
+        resize_and_reveal(t, 520);
+        resize_and_reveal(t, 360);
+        screenshot(t.host, "deep-" + layout + ".png");
+        t.actions();
     }
-    QCOMPARE(menu.count(), 1);
-    QCOMPARE(menu.first().first().value<QModelIndex>().row(), keyboard ? 0 : 1);
-    QCOMPARE(view.selectionModel()->selectedRows().size(), 2);
+    TB_COMPARE(t.completed.count(), 2u);
+    TB_COMPARE(t.menus.count(), 2u);
 }
-
-void TaskPresentationTest::cachedProgressCountsHiddenChildrenAndRefreshes() {
-    auto snapshot = snapshot_with_tasks();
-    TaskRecord grandchild;
+TB_TEST(taskMenusKeepSelection) {
+    for (auto layout : {"list", "table"})
+        for (bool keyboard : {true, false}) {
+            Tree t(480);
+            t.view.set_layout(layout);
+            t.view.set_current_task_id("parent");
+            t.view.select_all();
+            if (keyboard)
+                t.key(Key::F10, ModShift);
+            else
+                t.click(t.view.menu_rect(1));
+            TB_COMPARE(t.menus.count(), 1u);
+            TB_COMPARE(std::get<0>(t.menus.at(0)), keyboard ? "parent" : "child");
+            TB_COMPARE(t.view.selected_task_ids().size(), 2u);
+        }
+}
+TB_TEST(cachedProgressCountsHiddenChildrenAndRefreshes) {
+    Tree t;
+    auto& grandchild = t.snapshot.tasks["grandchild"];
     grandchild.id = "grandchild";
     grandchild.parent_id = "child";
     grandchild.status = TaskStatus::Done;
-    snapshot.tasks.emplace(grandchild.id, grandchild);
-    auto progress = count_task_progress(snapshot);
-    QStandardItemModel model;
-    // Only the parent is displayed: filtered-out children still contribute.
-    model.appendRow(make_task_row(snapshot.tasks.at("parent"), Settings{}, snapshot, {}, &progress));
-    QCOMPARE(model.index(0, 0).data(TaskProgressRole).toMap(), (QVariantMap{{"completed", 1}, {"total", 1}}));
-    QCOMPARE(progress.at("child").completed, 1);
-    snapshot.tasks.at("child").status = TaskStatus::Waiting;
-    progress = count_task_progress(snapshot);
-    model.clear();
-    model.appendRow(make_task_row(snapshot.tasks.at("parent"), Settings{}, snapshot, {}, &progress));
-    QCOMPARE(model.index(0, 0).data(TaskProgressRole).toMap(), (QVariantMap{{"completed", 0}, {"total", 1}}));
-    model.appendRow(make_task_row(grandchild, Settings{}, snapshot, {}, &progress));
-    QCOMPARE(model.index(1, 0).data(TaskProgressRole).toMap(), (QVariantMap{{"completed", 0}, {"total", 0}}));
+    auto progress = count_task_progress(t.snapshot);
+    TB_COMPARE(progress.at("child").completed, 1);
+    auto refresh = [&] {
+        t.view.set_tree({&t.snapshot.tasks.at("parent"), &grandchild}, {}, {}, t.snapshot, {}, &progress);
+        return t.view.visible_rows().front().progress;
+    };
+    auto first = refresh();
+    TB_COMPARE(first.completed, 1);
+    TB_COMPARE(first.total, 1);
+    t.snapshot.tasks.at("child").status = TaskStatus::Waiting;
+    progress = count_task_progress(t.snapshot);
+    auto next = refresh();
+    TB_COMPARE(next.completed, 0);
+    TB_COMPARE(next.total, 1);
+    TB_COMPARE(t.view.visible_rows().at(1).progress.total, 0);
+    TB_COMPARE(t.view.visible_rows().at(1).progress.completed, 0);
 }
-
-QTEST_MAIN(TaskPresentationTest)
-#include "test_task_presentation.moc"
+static void populate(Tree& t) {
+    std::vector<TaskRowModel> rows(1500);
+    for (size_t i = 0; i < rows.size(); ++i) {
+        rows[i].task_id = std::to_string(i);
+        rows[i].title = std::string(i % 3 == 0 ? 150 : 12, 'w');
+    }
+    t.view.set_rows(std::move(rows));
+    TB_VERIFY(t.host.settle());
+}
+TB_TEST(fenwickVirtualization) {
+    Tree t;
+    populate(t);
+    for (auto layout : {"list", "table"}) {
+        t.view.set_layout(layout);
+        t.view.scroll_to(0, t.view.row_bounds(750).y + t.view.scroll_y() -
+                                (t.view.layout() == "table" ? 32.f : 0.f));
+        TB_VERIFY(t.host.settle());
+        auto [first, last] = t.view.visible_row_range();
+        TB_VERIFY(first <= 750 && last > 750 && last - first < 15);
+        TB_COMPARE(t.view.row_bounds(750).bottom(), t.view.row_bounds(751).y);
+        t.view.scroll_to(0, t.view.max_scroll_y());
+        TB_COMPARE(t.view.visible_row_range().second, 1500u);
+    }
+}
+TB_TEST(scrollbarDragAndNamedColors) {
+    Tree t;
+    Settings settings;
+    settings.tag_colors["release"] = "CornflowerBlue";
+    t.reload(settings);
+    TB_COMPARE(t.view.visible_rows().front().tag_background.value(), (nuski::Color{100, 149, 237, 255}));
+    populate(t);
+    auto& ctx = t.host.context();
+    TB_VERIFY(t.view.onPointer({436, 8, MouseButton::Left, true}, ctx));
+    TB_VERIFY(t.view.onMove({436, 190}, ctx));
+    TB_VERIFY(t.view.scroll_y() > t.view.max_scroll_y() / 2);
+    TB_VERIFY(t.view.onPointer({436, 190, MouseButton::Left, false}, ctx));
+    auto y = t.view.scroll_y();
+    t.view.onMove({436, 20}, ctx);
+    TB_COMPARE(t.view.scroll_y(), y);
+}
+TB_TEST_MAIN()

@@ -2,127 +2,72 @@
 #pragma once
 
 #include "storage/mdbase_transfer.h"
-#include "storage/mdbase_import.h"
 
-#include <QDialog>
-#include <QFutureWatcher>
-#include <QWizard>
-#include <QWizardPage>
-#include <QLabel>
-#include <QLineEdit>
-#include <QPushButton>
-#include <QListWidget>
-#include <QProgressBar>
-#include <QCheckBox>
-#include <QComboBox>
-#include <QTableWidget>
-#include <QThreadPool>
+#include <nuski/core/signal.h>
+#include <nuski/ui/overlays.h>
 
-#include <filesystem>
 #include <cstddef>
-#include <cstdint>
-#include <optional>
+#include <filesystem>
+#include <memory>
 
-class QCloseEvent;
-class QProgressDialog;
+namespace nuski {
+class EventLoop;
+class ThreadPool;
+}
 
 namespace todobench {
 
-class WorkspaceController;
-
-// ---- Export dialog (7.1) ----
-class MdbaseExportDialog final : public QDialog {
-    Q_OBJECT
+class MdbaseExportDialog final : public nuski::ui::ModalDialog {
 public:
     explicit MdbaseExportDialog(const std::filesystem::path& workspace_root,
-                                std::size_t project_count,
-                                std::size_t task_count,
-                                std::size_t diagnostic_count,
-                                QWidget* parent = nullptr);
+                                std::size_t project_count, std::size_t task_count,
+                                std::size_t diagnostic_count, nuski::EventLoop* loop = nullptr,
+                                nuski::ThreadPool* dialog_pool = nullptr);
     ~MdbaseExportDialog() override;
 
-    void reject() override;
+    void set_destination(const std::filesystem::path& dest);
+    void start_export();
+    bool is_running() const noexcept;
+    void reject();
+    nuski::Signal<mdbase_transfer::TransferResult> exportFinished;
 
-private slots:
-    void choose_destination();
-    void run_export();
+    bool onKey(const nuski::ui::KeyEvent&, nuski::ui::UiContext&) override;
+    Widget* hitTest(float x, float y) override;
+    bool onPointer(const nuski::ui::PointerButtonEvent&, nuski::ui::UiContext&) override;
+    void onDismiss(nuski::ui::UiContext&) override;
 
 private:
-    void start_summary_scan();
-    void refresh_summary();
-    void finish_export(const mdbase_transfer::TransferResult& result);
-    void closeEvent(QCloseEvent* event) override;
-    std::filesystem::path workspace_root_;
-    std::size_t project_count_{0};
-    std::size_t task_count_{0};
-    std::size_t diagnostic_count_{0};
-    std::size_t attachment_count_{0};
-    std::size_t support_file_count_{0};
-    std::size_t inventory_warning_count_{0};
-    std::uint64_t source_bytes_{0};
-    bool summary_ready_{false};
-    QLineEdit* dest_edit_{nullptr};
-    QLabel* summary_{nullptr};
-    QPushButton* export_button_{nullptr};
-    QLabel* error_{nullptr};
-    QProgressDialog* export_progress_{nullptr};
-    QFutureWatcher<void>* summary_watcher_{nullptr};
-    QFutureWatcher<mdbase_transfer::TransferResult>* export_watcher_{nullptr};
-    QThreadPool worker_pool_;
-    mdbase_transfer::TransferCancellation summary_cancellation_;
-    mdbase_transfer::TransferCancellation export_cancellation_;
+    struct State;
+    std::unique_ptr<State> state_;
 };
 
-// ---- Import wizard (7.2) 5 pages: Source -> Records -> Review -> Progress -> Result ----
-class MdbaseImportWizard final : public QWizard {
-    Q_OBJECT
+class MdbaseImportWizard final : public nuski::ui::ModalDialog {
 public:
-    explicit MdbaseImportWizard(QWidget* parent = nullptr);
+    explicit MdbaseImportWizard(nuski::EventLoop* loop = nullptr,
+                                nuski::ThreadPool* dialog_pool = nullptr);
     ~MdbaseImportWizard() override;
 
-    void reject() override;
+    std::filesystem::path imported_workspace_path() const;
+    bool import_succeeded() const;
+    bool open_imported_workspace_requested() const;
+    int current_page() const noexcept;
+    void set_source_path(const std::filesystem::path& path);
+    void scan_source();
+    void set_destination_path(const std::filesystem::path& path);
+    bool go_next();
+    bool go_back();
+    bool is_running() const noexcept;
+    void reject();
+    nuski::Signal<> importCompleted;
 
-    // Result after accepted wizard
-    std::filesystem::path imported_workspace_path() const { return imported_path_; }
-    bool import_succeeded() const { return import_succeeded_; }
-    bool open_imported_workspace_requested() const { return open_imported_workspace_requested_; }
+    bool onKey(const nuski::ui::KeyEvent&, nuski::ui::UiContext&) override;
+    Widget* hitTest(float x, float y) override;
+    bool onPointer(const nuski::ui::PointerButtonEvent&, nuski::ui::UiContext&) override;
+    void onDismiss(nuski::ui::UiContext&) override;
 
 private:
-    // pages
-    class SourcePage;
-    class RecordsPage;
-    class ReviewPage;
-    class ProgressPage;
-    class ResultPage;
-
-    friend class SourcePage;
-    friend class RecordsPage;
-    friend class ReviewPage;
-    friend class ProgressPage;
-    friend class ResultPage;
-
-    // State held across pages
-    std::optional<mdbase_transfer::TransferSnapshot> snapshot_;
-    std::optional<mdbase_transfer::CollectionInspection> inspection_;
-    mdbase_transfer::ImportMapping mapping_;
-    std::optional<mdbase_transfer::TransferPreview> preview_;
-    std::filesystem::path destination_path_;
-    std::filesystem::path imported_path_;
-    bool import_succeeded_{false};
-    bool open_imported_workspace_requested_{false};
-    mdbase_transfer::TransferResult last_result_;
-    mdbase_transfer::TransferCancellation cancellation_;
-
-    QFutureWatcher<void>* source_watcher_{nullptr};
-    bool source_scan_running_{false};
-    QFutureWatcher<mdbase_transfer::TransferResult>* worker_watcher_{nullptr};
-    bool worker_running_{false};
-    QThreadPool worker_pool_;
-
-    void closeEvent(QCloseEvent* event) override;
-    void rebuild_preview();
-    void update_destination(const std::filesystem::path& p);
-    void set_last_result(const mdbase_transfer::TransferResult& r);
+    struct State;
+    std::unique_ptr<State> state_;
 };
 
 } // namespace todobench

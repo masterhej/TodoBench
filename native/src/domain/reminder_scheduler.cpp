@@ -2,7 +2,6 @@
 #include "domain/reminder_scheduler.h"
 
 #include <algorithm>
-
 #include <vector>
 
 namespace todobench {
@@ -44,8 +43,8 @@ void ReminderScheduler::mark_delivered(const ScheduledReminder& reminder) {
     snoozed_until_.erase(reminder_delivery_key(reminder));
 }
 
-bool ReminderScheduler::snooze(const ScheduledReminder& reminder, const QDateTime& until) {
-    if (!until.isValid()) return false;
+bool ReminderScheduler::snooze(const ScheduledReminder& reminder, const InstantMs& until) {
+    if (!until.valid) return false;
     delivered_keys_.erase(reminder_delivery_key(reminder));
     snoozed_until_[reminder_delivery_key(reminder)] = until;
     return true;
@@ -55,32 +54,34 @@ bool ReminderScheduler::is_delivered(const ScheduledReminder& reminder) const {
     return delivered_keys_.contains(reminder_delivery_key(reminder));
 }
 
-bool ReminderScheduler::is_due(const ScheduledReminder& reminder, const QDateTime& now) const {
-    if (is_delivered(reminder)) return false;
+bool ReminderScheduler::is_due(const ScheduledReminder& reminder, const InstantMs& now) const {
+    if (!now.valid || is_delivered(reminder)) return false;
     const auto* snoozed = snoozed_until(reminder);
-    return (snoozed == nullptr ? reminder.fire_at : *snoozed) <= now;
+    const auto effective_fire = snoozed == nullptr ? reminder.fire_at : *snoozed;
+    return effective_fire.valid && effective_fire <= now;
 }
 
-const QDateTime* ReminderScheduler::snoozed_until(const ScheduledReminder& reminder) const {
+const InstantMs* ReminderScheduler::snoozed_until(const ScheduledReminder& reminder) const {
     const auto found = snoozed_until_.find(reminder_delivery_key(reminder));
     return found == snoozed_until_.end() ? nullptr : &found->second;
 }
 
-void ReminderScheduler::restore_snoozed(const std::unordered_map<std::string, QDateTime>& values) {
+void ReminderScheduler::restore_snoozed(const std::unordered_map<std::string, InstantMs>& values) {
     snoozed_until_ = values;
 }
 
-std::unordered_map<std::string, QDateTime> ReminderScheduler::snoozed_values() const {
+std::unordered_map<std::string, InstantMs> ReminderScheduler::snoozed_values() const {
     return snoozed_until_;
 }
 
-size_t ReminderScheduler::deliver_due(const QDateTime& now) {
+size_t ReminderScheduler::deliver_due(const InstantMs& now) {
+    if (!now.valid) return 0;
     size_t delivered = 0;
     for (const auto& reminder : reminders_) {
         const auto key = reminder_delivery_key(reminder);
         const auto snoozed = snoozed_until_.find(key);
         const auto effective_fire = snoozed == snoozed_until_.end() ? reminder.fire_at : snoozed->second;
-        if (!effective_fire.isValid() || effective_fire > now || delivered_keys_.contains(key)) continue;
+        if (!effective_fire.valid || effective_fire > now || delivered_keys_.contains(key)) continue;
         if (deliver_ && deliver_(reminder)) {
             mark_delivered(reminder);
             ++delivered;
@@ -89,7 +90,7 @@ size_t ReminderScheduler::deliver_due(const QDateTime& now) {
     return delivered;
 }
 
-MissedReminderSummary ReminderScheduler::missed_summary(const QDateTime& now) const {
+MissedReminderSummary ReminderScheduler::missed_summary(const InstantMs& now) const {
     std::vector<ScheduledReminder> pending;
     for (const auto& reminder : reminders_) {
         if (delivered_keys_.contains(reminder_delivery_key(reminder))) continue;

@@ -1,150 +1,190 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include "tb_test.h"
 #include "app/onboarding_wizard.h"
-#include <QApplication>
-#include <QComboBox>
-#include <QLabel>
-#include <QLineEdit>
-#include <QListWidget>
-#include <QPushButton>
-#include <QRadioButton>
-#include <QTest>
-#include <QTemporaryDir>
-#include <QDir>
+#include "storage/workspace_store.h"
+#include <nuski/ui/virtual_list.h>
+#include <nuski/agent/test_harness.h>
+#include <nuski/ui/controls.h>
+#include <nuski/ui/text_controls.h>
+#include <cstdlib>
 #include <fstream>
+#include <nuski/gfx/image.h>
+
 using namespace todobench;
-class OnboardingTest final : public QObject {
-    Q_OBJECT
-private slots:
-    void samplePreviewMatchesSelection();
-    void finishCommitsChosenRecipe();
-    void cancellationWritesNothing();
-    void rejectsNonemptyDestination();
-    void existingWorkspaceSkipsSampleAndPreferences();
-    void failedCreationKeepsWizardOpen();
-    void rendersPages();
-};
+namespace ui = nuski::ui;
+using nuski::agent::AgentHarness;
+
+static nuski::gfx::FontFace load_test_font() {
+    auto font = nuski::gfx::defaultSystemFont();
+    TB_VERIFY(font);
+    return nuski::gfx::FontFace::loadFile(font->path, font->face_index).value();
+}
+
+template <typename T = ui::Widget> T& control(ui::Widget& root, std::string_view id) {
+    auto* result = dynamic_cast<T*>(root.find(id));
+    TB_VERIFY2(result, id);
+    return *result;
+}
+
+using nuski::gfx::Image;
+static Image straight_image(const nuski::gfx::SoftwareBackend& frame) {
+    auto bytes = frame.pixels();
+    Image result{frame.width(), frame.height(), {bytes.begin(), bytes.end()}};
+    auto& pixels = result.pixels;
+    for (size_t i = 0; i < pixels.size(); i += 4) {
+        if (frame.format() == nuski::gfx::FramebufferFormat::BGRA8)
+            std::swap(pixels[i], pixels[i + 2]);
+        unsigned alpha = pixels[i + 3];
+        for (unsigned c = 0; c < 3; ++c)
+            pixels[i + c] = alpha ? std::min(255u, (pixels[i + c] * 255u + alpha / 2) / alpha) : 0;
+    }
+    return result;
+}
+static void screenshot(AgentHarness& host, const std::string& name) {
+    TB_VERIFY(host.settle());
+    const char* folder = std::getenv("TODOBENCH_ONBOARDING_SCREENSHOTS");
+    if (!folder || !*folder)
+        return;
+    std::filesystem::create_directories(folder);
+    auto data = nuski::gfx::encodePng(straight_image(host.bridge().pixels()));
+    TB_VERIFY(!data.empty());
+    std::ofstream out(std::filesystem::path(folder) / name, std::ios::binary);
+    TB_VERIFY(out.write(reinterpret_cast<const char*>(data.data()), data.size()));
+}
+
 namespace {
-void choose_destination(OnboardingWizard& wizard, const QString& root) {
-    wizard.next(); // Workflow -> Location
-    wizard.findChild<QLineEdit*>("workspaceDirectory")->setText(root);
-    wizard.findChild<QLineEdit*>("workspaceName")->setText("My practice workspace");
-}
-}
-void OnboardingTest::samplePreviewMatchesSelection() {
-    OnboardingWizard wizard(nullptr, [](const auto&, auto&) { return true; }, true);
-    auto* choices = wizard.findChild<QListWidget*>("sampleWorkflows");
-    QCOMPARE(choices->count(), 8);
-    choices->setCurrentRow(5);
-    QCOMPARE(wizard.selection().recipe.workflow, "client");
-    QVERIFY(wizard.findChild<QListWidget*>("sampleTaskPreview")->item(0)->text().contains("Northline Plastering"));
-    QVERIFY(wizard.findChild<QLabel*>("sampleDescription")->text().contains("20 tasks"));
-}
-void OnboardingTest::finishCommitsChosenRecipe() {
-    QTemporaryDir temporary;
-    bool committed = false;
-    WorkspaceSetup actual;
-    OnboardingWizard wizard(nullptr, [&](const auto& setup, auto&) { committed = true; actual = setup; return true; }, true);
-    wizard.show();
-    wizard.findChild<QListWidget*>("sampleWorkflows")->setCurrentRow(6);
-    choose_destination(wizard, temporary.path());
-    wizard.next(); // Preferences
-    wizard.findChild<QComboBox*>("setupTheme")->setCurrentIndex(1);
-    wizard.findChild<QComboBox*>("setupKeyboard")->setCurrentIndex(1);
-    wizard.next(); // Review
-    QVERIFY(!committed);
-    wizard.button(QWizard::FinishButton)->click();
-    QVERIFY(committed);
-    QCOMPARE(actual.recipe.workflow, "launch");
-    QCOMPARE(actual.recipe.theme, "light");
-    QCOMPARE(actual.recipe.keyboard, "total_commander");
-    QCOMPARE(actual.directory, std::filesystem::path(temporary.path().toStdString()));
-}
-void OnboardingTest::cancellationWritesNothing() {
-    QTemporaryDir temporary;
-    bool committed = false;
-    OnboardingWizard wizard(nullptr, [&](const auto&, auto&) { committed = true; return true; }, true);
-    wizard.show();
-    choose_destination(wizard, temporary.path());
-    wizard.reject();
-    QVERIFY(!committed);
-    QVERIFY(std::filesystem::is_empty(temporary.path().toStdString()));
-}
-void OnboardingTest::rejectsNonemptyDestination() {
-    QTemporaryDir temporary;
-    std::ofstream(std::filesystem::path(temporary.path().toStdString()) / "keep.txt") << "keep";
-    OnboardingWizard wizard(nullptr, [](const auto&, auto&) { return true; }, true);
-    wizard.show();
-    choose_destination(wizard, temporary.path());
-    wizard.next();
-    QCOMPARE(wizard.currentId(), 2);
-    QVERIFY(wizard.findChild<QLabel*>("workspaceLocationError")->text().contains("not empty"));
-}
-void OnboardingTest::existingWorkspaceSkipsSampleAndPreferences() {
-    QTemporaryDir temporary;
-    const auto root = std::filesystem::path(temporary.path().toStdString()) / "existing";
-    QCOMPARE(WorkspaceStore::create_workspace(root, "Existing").status, SaveStatus::Saved);
-    bool existing = false;
-    OnboardingWizard wizard(nullptr, [&](const auto& setup, auto&) { existing = setup.open_existing; return true; });
-    wizard.show();
-    wizard.findChild<QRadioButton*>("openExistingChoice")->setChecked(true);
-    wizard.next();
-    QCOMPARE(wizard.currentId(), 2);
-    wizard.findChild<QLineEdit*>("workspaceDirectory")->setText(QString::fromStdString(root.string()));
-    wizard.next();
-    QCOMPARE(wizard.currentId(), 4);
-    wizard.button(QWizard::FinishButton)->click();
-    QVERIFY(existing);
-}
-void OnboardingTest::failedCreationKeepsWizardOpen() {
-    QTemporaryDir temporary;
-    OnboardingWizard wizard(nullptr, [](const auto&, QString& error) { error = "Disk is full"; return false; }, true);
-    wizard.show();
-    choose_destination(wizard, temporary.path());
-    wizard.next();
-    wizard.next();
-    wizard.button(QWizard::FinishButton)->click();
-    QApplication::processEvents();
-    QVERIFY(wizard.isVisible());
-    auto* error = wizard.findChild<QLabel*>("setupError");
-    QCOMPARE(error->text(), QString("Disk is full"));
-    QVERIFY(error->isVisible() && error->hasFocus());
-    const auto screenshots = qEnvironmentVariable("TODOBENCH_ONBOARDING_SCREENSHOTS");
-    if (!screenshots.isEmpty()) {
-        QDir().mkpath(screenshots);
-        QVERIFY(wizard.grab().save(screenshots + "/creation-error.png"));
+struct Setup {
+    tb::test::TempDir temp;
+    std::vector<WorkspaceSetup> commits;
+    std::string failure;
+    AgentHarness host;
+    OnboardingWizard& wizard;
+    explicit Setup(bool new_only = true)
+        : host(std::make_unique<OnboardingWizard>(
+                   [this](const WorkspaceSetup& setup, std::string& error) {
+                       commits.push_back(setup);
+                       error = failure;
+                       return error.empty();
+                   },
+                   new_only),
+               load_test_font(), 1000, 760),
+          wizard(dynamic_cast<OnboardingWizard&>(host.root())) {
+        TB_VERIFY(host.settle());
     }
-}
-bool save_workflow_screenshots(OnboardingWizard& wizard, const QString& screenshots) {
-    auto* choices = wizard.findChild<QListWidget*>("sampleWorkflows");
-    const auto selected = choices->currentRow();
-    for (int row = 0; row < choices->count(); ++row) {
-        choices->setCurrentRow(row);
-        QApplication::processEvents();
-        if (!wizard.grab().save(screenshots + "/workflow-" + QString::number(row) + ".png")) return false;
+    void destination() {
+        TB_VERIFY(wizard.go_next());
+        TB_COMPARE(wizard.current_page(), 2);
+        control<ui::LineEdit>(wizard, "workspaceDirectory").setText(temp.path().string());
+        control<ui::LineEdit>(wizard, "workspaceName").setText("My practice workspace");
     }
-    choices->setCurrentRow(selected);
-    return true;
+    void finish() {
+        TB_COMPARE(wizard.current_page(), 4);
+        TB_VERIFY(commits.empty());
+        control<ui::Button>(wizard, "finishButton").clicked.emit();
+        TB_COMPARE(commits.size(), 1u);
+    }
+};
+} // namespace
+TB_TEST(samplePreviewMatchesSelection) {
+    Setup s;
+    auto& w = s.wizard;
+    TB_COMPARE(control<ui::VirtualList>(w, "sampleWorkflows").items().size(), 8u);
+    w.select_workflow(5);
+    TB_COMPARE(w.selection().recipe.workflow, "client");
+    TB_VERIFY(
+        control<ui::VirtualList>(w, "sampleTaskPreview").items().at(0).title.find("Northline Plastering") !=
+        std::string::npos);
+    TB_VERIFY(control(w, "sampleDescription").accessibleName.find("20 tasks") != std::string::npos);
 }
-
-bool save_onboarding_page(OnboardingWizard& wizard, const QString& screenshots, int page) {
-    if (screenshots.isEmpty()) return true;
-    QDir().mkpath(screenshots);
-    if (!wizard.grab().save(screenshots + "/page-" + QString::number(page) + ".png")) return false;
-    return page != 1 || save_workflow_screenshots(wizard, screenshots);
+TB_TEST(finishCommitsChosenRecipe) {
+    Setup s;
+    s.wizard.select_workflow(6);
+    s.destination();
+    TB_VERIFY(s.wizard.go_next());
+    control<ui::ComboBox>(s.wizard, "setupTheme").select(1);
+    control<ui::ComboBox>(s.wizard, "setupKeyboard").select(1);
+    TB_VERIFY(s.wizard.go_next());
+    s.finish();
+    const auto& actual = s.commits.front();
+    TB_COMPARE(actual.recipe.workflow, "launch");
+    TB_COMPARE(actual.recipe.theme, "light");
+    TB_COMPARE(actual.recipe.keyboard, "total_commander");
+    TB_COMPARE(actual.directory, s.temp.path());
 }
-
-void OnboardingTest::rendersPages() {
-    QTemporaryDir temporary;
-    OnboardingWizard wizard(nullptr, [](const auto&, auto&) { return true; });
-    wizard.show();
-    wizard.findChild<QLineEdit*>("workspaceDirectory")->setText(temporary.path());
-    const auto screenshots = qEnvironmentVariable("TODOBENCH_ONBOARDING_SCREENSHOTS");
+TB_TEST(cancellationWritesNothing) {
+    Setup s;
+    s.destination();
+    s.wizard.reject();
+    TB_VERIFY(s.commits.empty());
+    TB_VERIFY(std::filesystem::is_empty(s.temp.path()));
+}
+TB_TEST(rejectsNonemptyDestination) {
+    Setup s;
+    std::ofstream(s.temp.path() / "keep.txt") << "keep";
+    s.destination();
+    TB_VERIFY(!s.wizard.go_next());
+    TB_COMPARE(s.wizard.current_page(), 2);
+    TB_VERIFY(control(s.wizard, "workspaceLocationError").accessibleName.find("not empty") !=
+              std::string::npos);
+}
+TB_TEST(existingWorkspaceSkipsSampleAndPreferences) {
+    Setup s(false);
+    auto root = s.temp.path() / "existing";
+    TB_COMPARE(WorkspaceStore::create_workspace(root, "Existing").status, SaveStatus::Saved);
+    control<ui::RadioButton>(s.wizard, "openExistingChoice").setChecked(true);
+    TB_VERIFY(s.wizard.go_next());
+    TB_COMPARE(s.wizard.current_page(), 2);
+    control<ui::LineEdit>(s.wizard, "workspaceDirectory").setText(root.string());
+    TB_VERIFY(s.wizard.go_next());
+    s.finish();
+    TB_VERIFY(s.commits.front().open_existing);
+}
+TB_TEST(failedCreationKeepsWizardOpen) {
+    Setup s;
+    s.failure = "Disk is full";
+    s.destination();
+    TB_VERIFY(s.wizard.go_next());
+    TB_VERIFY(s.wizard.go_next());
+    TB_VERIFY(s.host.settle());
+    s.finish();
+    screenshot(s.host, "creation-error.png");
+    TB_VERIFY(s.wizard.visible);
+    auto& error = control(s.wizard, "setupError");
+    TB_COMPARE(error.accessibleName, s.failure);
+    TB_VERIFY(error.visible && control(s.wizard, "setupErrorBanner").visible);
+    TB_COMPARE(s.host.context().focused(), &error);
+}
+TB_TEST(rendersPages) {
+    Setup s(false);
+    control<ui::LineEdit>(s.wizard, "workspaceDirectory").setText(s.temp.path().string());
     for (int page = 0; page < 5; ++page) {
-        QApplication::processEvents();
-        QCOMPARE(wizard.currentId(), page);
-        QVERIFY(save_onboarding_page(wizard, screenshots, page));
-        if (page < 4) wizard.next();
+        TB_COMPARE(s.wizard.current_page(), page);
+        screenshot(s.host, "page-" + std::to_string(page) + ".png");
+        if (page == 1) {
+            auto& list = control<ui::VirtualList>(s.wizard, "sampleWorkflows");
+            auto selected = list.currentIndex();
+            for (size_t i = 0; i < list.items().size(); ++i) {
+                s.wizard.select_workflow(i);
+                screenshot(s.host, "workflow-" + std::to_string(i) + ".png");
+            }
+            s.wizard.select_workflow(selected);
+        }
+        if (page < 4)
+            TB_VERIFY(s.wizard.go_next());
     }
 }
-QTEST_MAIN(OnboardingTest)
-#include "test_onboarding.moc"
+TB_TEST(enterAdvancesAndOnlyFinishesOnReview) {
+    Setup s(false);
+    control<ui::LineEdit>(s.wizard, "workspaceDirectory").setText(s.temp.path().string());
+    ui::KeyEvent enter;
+    enter.key = ui::Key::Return;
+    enter.pressed = true;
+    for (int page = 0; page <= 4; ++page) {
+        TB_COMPARE(s.wizard.current_page(), page);
+        TB_VERIFY(s.commits.empty());
+        TB_VERIFY(s.wizard.onKey(enter, s.host.context()));
+    }
+    TB_COMPARE(s.commits.size(), 1u);
+    TB_VERIFY(!s.wizard.visible);
+}
+TB_TEST_MAIN()

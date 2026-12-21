@@ -1,16 +1,29 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "app/theme.h"
 
-#include <QApplication>
-#include <QRegularExpression>
-#include <QStyle>
-#include <QStyleFactory>
-#include <QWidget>
-#include <algorithm>
-#include <cmath>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <nuski/ui/ui_context.h>
+#include <nuski/window/window.h>
+#include <span>
 
 namespace todobench {
 namespace {
+
+constexpr std::array<nuski::Color AppPalette::*, 11> kRoleMembers{{
+    &AppPalette::window,
+    &AppPalette::surface,
+    &AppPalette::alternate,
+    &AppPalette::text,
+    &AppPalette::muted,
+    &AppPalette::button,
+    &AppPalette::button_text,
+    &AppPalette::accent,
+    &AppPalette::selected_text,
+    &AppPalette::border,
+    &AppPalette::link,
+}};
 
 struct PaletteSeed {
     const char* window;
@@ -40,68 +53,75 @@ const std::unordered_map<std::string, PaletteSeed>& seeds() {
     return values;
 }
 
-struct SystemAppearance {
-    QPalette palette{QApplication::palette()};
-    QString style{QApplication::style()->objectName()};
-};
-
-SystemAppearance& system_appearance() {
-    static SystemAppearance appearance;
-    return appearance;
+constexpr bool is_hex_digit(char ch) noexcept {
+    return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F');
 }
 
-QColor mix(const QColor& first, const QColor& second, double amount) {
-    return QColor::fromRgbF(first.redF() * amount + second.redF() * (1 - amount),
-        first.greenF() * amount + second.greenF() * (1 - amount),
-        first.blueF() * amount + second.blueF() * (1 - amount));
+constexpr std::uint8_t hex_nibble(char ch) noexcept {
+    if (ch >= '0' && ch <= '9') return static_cast<std::uint8_t>(ch - '0');
+    if (ch >= 'a' && ch <= 'f') return static_cast<std::uint8_t>(10 + (ch - 'a'));
+    return static_cast<std::uint8_t>(10 + (ch - 'A'));
 }
 
-void complete_palette(QPalette& palette) {
-    const auto surface = palette.color(QPalette::Base);
-    const auto button = palette.color(QPalette::Button);
-    const auto muted = palette.color(QPalette::PlaceholderText);
-    palette.setColor(QPalette::Light, button.lighter(125));
-    palette.setColor(QPalette::Midlight, button.lighter(110));
-    palette.setColor(QPalette::Dark, palette.color(QPalette::Mid));
-    palette.setColor(QPalette::Shadow, palette.color(QPalette::Mid).darker(140));
-    palette.setColor(QPalette::ToolTipBase, surface);
-    palette.setColor(QPalette::ToolTipText, palette.color(QPalette::Text));
-    palette.setColor(QPalette::LinkVisited, palette.color(QPalette::Link).darker(110));
-    palette.setColor(QPalette::Accent, palette.color(QPalette::Highlight));
-    for (const auto role : {QPalette::Text, QPalette::WindowText, QPalette::ButtonText}) {
-        palette.setColor(QPalette::Disabled, role, muted);
-    }
-    palette.setColor(QPalette::Disabled, QPalette::Highlight, mix(palette.color(QPalette::Highlight), surface, 0.35));
-    palette.setColor(QPalette::Disabled, QPalette::HighlightedText, palette.color(QPalette::Text));
+constexpr std::uint8_t hex_byte(char high, char low) noexcept {
+    return static_cast<std::uint8_t>((hex_nibble(high) << 4) | hex_nibble(low));
 }
 
-QPalette seed_palette(const PaletteSeed& seed) {
-    QPalette palette;
-    palette.setColor(QPalette::Window, QColor(seed.window));
-    palette.setColor(QPalette::Base, QColor(seed.surface));
-    palette.setColor(QPalette::AlternateBase, QColor(seed.alternate));
-    palette.setColor(QPalette::Text, QColor(seed.text));
-    palette.setColor(QPalette::WindowText, QColor(seed.text));
-    palette.setColor(QPalette::PlaceholderText, QColor(seed.muted));
-    palette.setColor(QPalette::Button, QColor(seed.button));
-    palette.setColor(QPalette::ButtonText, QColor(seed.text));
-    palette.setColor(QPalette::Highlight, QColor(seed.accent));
-    palette.setColor(QPalette::HighlightedText, QColor(seed.selected_text));
-    palette.setColor(QPalette::Mid, QColor(seed.border));
-    palette.setColor(QPalette::Link, QColor(seed.accent));
-    palette.setColor(QPalette::BrightText, QColor(seed.text));
-    complete_palette(palette);
+constexpr nuski::Color with_alpha(nuski::Color color, std::uint8_t alpha) noexcept {
+    color.a = alpha;
+    return color;
+}
+
+nuski::Color must_parse_hex(std::string_view hex) noexcept {
+    return parse_hex_color(hex).value_or(nuski::Color{});
+}
+
+AppPalette seed_palette(const PaletteSeed& seed) noexcept {
+    AppPalette palette{};
+    palette.window = must_parse_hex(seed.window);
+    palette.surface = must_parse_hex(seed.surface);
+    palette.alternate = must_parse_hex(seed.alternate);
+    palette.text = must_parse_hex(seed.text);
+    palette.muted = must_parse_hex(seed.muted);
+    palette.button = must_parse_hex(seed.button);
+    palette.button_text = palette.text;
+    palette.accent = must_parse_hex(seed.accent);
+    palette.selected_text = must_parse_hex(seed.selected_text);
+    palette.border = must_parse_hex(seed.border);
+    palette.link = palette.accent;
+    palette.dark = nuski::relativeLuminance(palette.window) < 0.5;
     return palette;
 }
 
-double luminance(const QColor& color) {
-    const auto linear = [](double value) {
-        return value <= 0.04045 ? value / 12.92 : std::pow((value + 0.055) / 1.055, 2.4);
-    };
-    return 0.2126 * linear(color.redF()) + 0.7152 * linear(color.greenF()) + 0.0722 * linear(color.blueF());
+void populate_status_and_chrome(nuski::ThemeTokens& tokens,
+                                const AppPalette& palette,
+                                std::span<const nuski::Color> surfaces) noexcept {
+    tokens.success = nuski::ensureContrastOnAll({0x34, 0x84, 0x55, 255}, surfaces);
+    tokens.onSuccess = nuski::readableText(tokens.success);
+    tokens.warning = nuski::ensureContrastOnAll({0xa3, 0x67, 0x13, 255}, surfaces);
+    tokens.onWarning = nuski::readableText(tokens.warning);
+    tokens.danger = nuski::ensureContrastOnAll({0xc7, 0x47, 0x50, 255}, surfaces);
+    tokens.onDanger = nuski::readableText(tokens.danger);
+    tokens.info = nuski::ensureContrastOnAll({0x38, 0x7d, 0xb3, 255}, surfaces);
+    tokens.onInfo = nuski::readableText(tokens.info);
+    tokens.tooltip = palette.surface;
+    tokens.onTooltip = palette.text;
+    tokens.scrim = {0, 0, 0, static_cast<std::uint8_t>(palette.dark ? 160 : 104)};
+    tokens.shadow = {0, 0, 0, static_cast<std::uint8_t>(palette.dark ? 112 : 52)};
+    tokens.scrollbar = tokens.borderStrong;
 }
 
 }  // namespace
+
+nuski::Color AppPalette::color(PaletteRole role) const noexcept {
+    const auto index = static_cast<std::size_t>(role);
+    return index < kRoleMembers.size() ? this->*kRoleMembers[index] : nuski::Color{};
+}
+
+void AppPalette::set_color(PaletteRole role, nuski::Color value) noexcept {
+    const auto index = static_cast<std::size_t>(role);
+    if (index < kRoleMembers.size()) this->*kRoleMembers[index] = value;
+}
 
 const std::vector<ThemePreset>& theme_presets() {
     static const std::vector<ThemePreset> values{
@@ -122,27 +142,69 @@ const std::vector<ThemePreset>& theme_presets() {
 
 const std::vector<ThemeColorRole>& theme_color_roles() {
     static const std::vector<ThemeColorRole> values{
-        {"window", "Window background", QPalette::Window},
-        {"surface", "List and editor background", QPalette::Base},
-        {"alternate", "Alternate task rows", QPalette::AlternateBase},
-        {"text", "Main text", QPalette::Text},
-        {"muted", "Secondary / disabled text", QPalette::PlaceholderText},
-        {"button", "Button background", QPalette::Button},
-        {"button_text", "Button text", QPalette::ButtonText},
-        {"accent", "Selection and accent", QPalette::Highlight},
-        {"selected_text", "Selected text", QPalette::HighlightedText},
-        {"border", "Borders", QPalette::Mid},
-        {"link", "Links", QPalette::Link}
+        {"window", "Window background", PaletteRole::Window},
+        {"surface", "List and editor background", PaletteRole::Surface},
+        {"alternate", "Alternate task rows", PaletteRole::Alternate},
+        {"text", "Main text", PaletteRole::Text},
+        {"muted", "Secondary / disabled text", PaletteRole::Muted},
+        {"button", "Button background", PaletteRole::Button},
+        {"button_text", "Button text", PaletteRole::ButtonText},
+        {"accent", "Selection and accent", PaletteRole::Accent},
+        {"selected_text", "Selected text", PaletteRole::SelectedText},
+        {"border", "Borders", PaletteRole::Border},
+        {"link", "Links", PaletteRole::Link}
     };
     return values;
 }
 
-bool valid_theme_color(const QString& color) {
-    static const QRegularExpression pattern("^#[0-9a-fA-F]{6}$");
-    return pattern.match(color).hasMatch();
+bool valid_theme_color(std::string_view color) {
+    if (color.size() != 7 || color[0] != '#') return false;
+    for (std::size_t i = 1; i < color.size(); ++i) {
+        if (!is_hex_digit(color[i])) return false;
+    }
+    return true;
 }
 
-QPalette system_theme_palette() { return system_appearance().palette; }
+std::optional<nuski::Color> parse_hex_color(std::string_view hex) {
+    if (!valid_theme_color(hex)) return std::nullopt;
+    return nuski::Color{
+        hex_byte(hex[1], hex[2]),
+        hex_byte(hex[3], hex[4]),
+        hex_byte(hex[5], hex[6]),
+        255
+    };
+}
+
+std::string format_hex_color(nuski::Color color) {
+    constexpr char kHex[] = "0123456789abcdef";
+    std::string out(7, '#');
+    out[1] = kHex[(color.r >> 4) & 0x0f];
+    out[2] = kHex[color.r & 0x0f];
+    out[3] = kHex[(color.g >> 4) & 0x0f];
+    out[4] = kHex[color.g & 0x0f];
+    out[5] = kHex[(color.b >> 4) & 0x0f];
+    out[6] = kHex[color.b & 0x0f];
+    return out;
+}
+
+AppPalette system_theme_palette() {
+    const auto info = nuski::window::querySystemTheme();
+    const nuski::Color backdrop = info.dark ? nuski::Color{0, 0, 0, 255} : nuski::Color{255, 255, 255, 255};
+    AppPalette palette{};
+    palette.dark = info.dark;
+    palette.window = nuski::blend(info.windowBg, backdrop);
+    palette.surface = nuski::blend(info.surfaceBg, palette.window);
+    palette.text = nuski::blend(info.text, palette.surface);
+    palette.muted = nuski::blend(info.muted, palette.surface);
+    palette.accent = nuski::blend(info.accent, palette.surface);
+    palette.alternate = nuski::blend(with_alpha(palette.text, info.dark ? 18 : 12), palette.surface);
+    palette.button = nuski::blend(with_alpha(palette.text, info.dark ? 28 : 20), palette.window);
+    palette.button_text = palette.text;
+    palette.selected_text = nuski::readableText(palette.accent);
+    palette.border = nuski::blend(with_alpha(palette.text, info.dark ? 78 : 68), palette.surface);
+    palette.link = palette.accent;
+    return palette;
+}
 
 const ColorOverrides& theme_overrides(const Settings& settings) {
     static const ColorOverrides empty;
@@ -150,41 +212,60 @@ const ColorOverrides& theme_overrides(const Settings& settings) {
     return found == settings.theme_overrides.end() ? empty : found->second;
 }
 
-QPalette theme_palette(const std::string& id, const ColorOverrides& overrides, const QPalette& system) {
+AppPalette theme_palette(const std::string& id, const ColorOverrides& overrides, const AppPalette& system) {
     const auto found = seeds().find(id);
-    auto palette = found == seeds().end() ? system : seed_palette(found->second);
+    AppPalette palette = found == seeds().end() ? system : seed_palette(found->second);
+    bool window_overridden = false;
     for (const auto& role : theme_color_roles()) {
         const auto custom = overrides.find(role.key);
-        if (custom == overrides.end() || !valid_theme_color(QString::fromStdString(custom->second))) continue;
-        palette.setColor(role.role, QColor(QString::fromStdString(custom->second)));
-        if (role.role == QPalette::Text) palette.setColor(QPalette::WindowText, palette.color(QPalette::Text));
+        if (custom == overrides.end()) continue;
+        const auto parsed = parse_hex_color(custom->second);
+        if (!parsed) continue;
+        palette.set_color(role.role, *parsed);
+        if (role.role == PaletteRole::Window) window_overridden = true;
     }
-    if (!overrides.empty()) complete_palette(palette);
+    if (window_overridden) palette.dark = nuski::relativeLuminance(palette.window) < 0.5;
     return palette;
 }
 
-void apply_theme(const Settings& settings) {
-    const auto& system = system_appearance();
-    const auto& overrides = theme_overrides(settings);
-    // Qt stylesheet styles cache resolved widget palettes. Unpolish them before
-    // changing the application palette, then resolve their rules against it again.
-    std::vector<std::pair<QWidget*, QString>> stylesheets;
-    for (auto* widget : QApplication::allWidgets()) {
-        if (!widget->styleSheet().isEmpty()) stylesheets.emplace_back(widget, widget->styleSheet());
-    }
-    for (const auto& [widget, sheet] : stylesheets) widget->setStyleSheet({});
-    const auto style_name = settings.theme == "system" && overrides.empty() ? system.style : QString("fusion");
-    if (QApplication::style()->objectName().compare(style_name, Qt::CaseInsensitive) != 0) {
-        if (auto* style = QStyleFactory::create(style_name)) QApplication::setStyle(style);
-    }
-    QApplication::setPalette(theme_palette(settings.theme, overrides, system.palette));
-    for (const auto& [widget, sheet] : stylesheets) widget->setStyleSheet(sheet);
+nuski::ThemeTokens theme_tokens_for(const AppPalette& palette) {
+    nuski::ThemeTokens tokens{};
+    tokens.window = palette.window;
+    tokens.surface = palette.surface;
+    tokens.surfaceRaised = palette.button;
+    tokens.surfaceSunken = palette.alternate;
+    tokens.surfaceHover = nuski::blend(with_alpha(palette.button_text, palette.dark ? 20 : 14), palette.button);
+    tokens.surfacePressed = nuski::blend(with_alpha(palette.button_text, palette.dark ? 34 : 26), palette.button);
+    tokens.text = palette.text;
+    tokens.textSecondary = palette.muted;
+    tokens.textMuted = palette.muted;
+    tokens.textDisabled = nuski::blend(with_alpha(palette.muted, 175), palette.surface);
+    tokens.border = palette.border;
+    tokens.borderStrong = nuski::blend(with_alpha(palette.text, palette.dark ? 110 : 96), palette.border);
+    tokens.divider = nuski::blend(with_alpha(palette.border, 140), palette.surface);
+    tokens.accent = palette.accent;
+    tokens.onAccent = palette.selected_text;
+    tokens.accentHover = nuski::blend(with_alpha(palette.selected_text, 22), palette.accent);
+    tokens.accentPressed = nuski::blend(with_alpha(palette.selected_text, 40), palette.accent);
+    tokens.focusRing = nuski::ensureContrast(palette.accent, palette.surface, 3.0);
+    tokens.selection = palette.accent;
+    tokens.onSelection = palette.selected_text;
+    tokens.link = palette.link;
+    tokens.linkHover = nuski::blend(with_alpha(palette.text, 48), palette.link);
+    const std::array surfaces{tokens.window, tokens.surface, tokens.surfaceRaised, tokens.surfaceSunken};
+    populate_status_and_chrome(tokens, palette, surfaces);
+    return tokens;
 }
 
-double color_contrast(const QColor& foreground, const QColor& background) {
-    const auto first = luminance(foreground);
-    const auto second = luminance(background);
-    return (std::max(first, second) + 0.05) / (std::min(first, second) + 0.05);
+void apply_theme(const Settings& settings, nuski::ui::UiContext& ctx) {
+    const auto& overrides = theme_overrides(settings);
+    const auto palette = theme_palette(settings.theme, overrides, system_theme_palette());
+    ctx.theme = theme_tokens_for(palette);
+    ctx.followSystemTheme = (settings.theme == "system" && overrides.empty());
+}
+
+double color_contrast(nuski::Color foreground, nuski::Color background) {
+    return nuski::contrast(foreground, background);
 }
 
 }  // namespace todobench

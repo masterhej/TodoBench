@@ -15,7 +15,6 @@ root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 [ "$version" = "$(python3 "$root/scripts/version.py")" ] || exit 1
 
 command -v cmake >/dev/null 2>&1 || { echo "cmake is required" >&2; exit 1; }
-command -v macdeployqt >/dev/null 2>&1 || { echo "macdeployqt is required" >&2; exit 1; }
 
 case "$(uname -m)" in
     x86_64) release_arch=x86_64 ;;
@@ -26,7 +25,7 @@ esac
 mkdir -p "$output_dir"
 output_dir=$(CDPATH= cd -- "$output_dir" && pwd)
 
-cmake --preset release -B "$build_dir" -DTODOBENCH_BUNDLE_RUNTIME=ON
+cmake --preset release -B "$build_dir"
 cmake --build "$build_dir" --parallel
 
 stage="$build_dir/macos-stage"
@@ -35,7 +34,7 @@ cmake --install "$build_dir" --prefix "$stage"
 
 bundle=$(find "$stage" -maxdepth 2 -name 'TodoBench.app' -print -quit)
 [ -n "$bundle" ] || { echo "TodoBench.app was not installed" >&2; exit 1; }
-macdeployqt "$bundle" -always-overwrite
+python3 "$root/scripts/bundle-macos-dylibs.py" "$bundle"
 mkdir -p "$bundle/Contents/Resources/doc"
 cp -R "$stage/share/doc/TodoBench/." "$bundle/Contents/Resources/doc/"
 cp "$root/LICENSE" "$root/packaging/THIRD_PARTY_NOTICES.md" "$bundle/Contents/Resources/" 2>/dev/null || \

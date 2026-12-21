@@ -11,7 +11,10 @@ python scripts/check-quality.py --build-dir build/dev
 
 Use `cmake --preset asan` for Linux AddressSanitizer/UndefinedBehaviorSanitizer and `cmake --preset release` for a release build.
 
-The native project uses Qt 6.8+ supplied as an SDK and either system packages or vcpkg manifest mode for yaml-cpp, cmark-gfm, and libarchive. CI and release builds pin Qt 6.8.3; this repository does not vendor Qt.
+The native project uses C++20 with Nuski. CMake checks `TODOBENCH_NUSKI_DIR` first,
+then looks for an installed Nuski package on `CMAKE_PREFIX_PATH`. If neither is
+available, `FetchContent` defaults to Nuski `v0.1.0`. Use system packages or vcpkg
+manifest mode for yaml-cpp, cmark-gfm, and libarchive.
 
 If `VCPKG_ROOT` is set, configure with:
 
@@ -41,7 +44,7 @@ files. It reports initial-open and note-save times, and verifies that saving one
 note preserves unrelated persistent model indexes. Run it independently with:
 
 ```bash
-QT_QPA_PLATFORM=offscreen python scripts/run-qt-test.py build/dev/test_main_window largeWorkspaceEditsKeepRows
+build/dev/test_main_window large_workspace_1500_tasks_and_attachments_render_filter_and_edit
 ```
 
 Normal commands update affected records instead of reparsing every task. Task rows

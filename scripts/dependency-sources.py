@@ -26,28 +26,6 @@ def download(url, destination, expected=None):
     return {'url': url, 'file': destination.name, 'sha256': digest}
 
 
-def qt_sources(stage):
-    records = []
-    for module in ('qtbase', 'qtsvg'):
-        url = f'https://download.qt.io/archive/qt/6.8/6.8.3/submodules/{module}-everywhere-src-6.8.3.tar.xz'
-        checksum = urlopen(url + '.sha256', timeout=120).read().decode().split()[0]
-        records.append(download(url, stage / url.rsplit('/', 1)[1], checksum))
-    return records
-
-
-def qt_icu_source(stage):
-    # Qt's official 6.8.3 Linux SDK includes ICU 73.2, separate from Ubuntu ICU.
-    # The pinned Qt provisioning recipe records the binary's provenance.
-    recipe = 'https://raw.githubusercontent.com/qt/qt5/v6.8.3/coin/provisioning/qtci-linux-RHEL-8.10-x86_64/30-install_icu.sh'
-    records = [download(recipe, stage / 'qt-sdk-icu-provisioning.sh')]
-    source = 'https://github.com/unicode-org/icu/releases/download/release-73-2/icu4c-73_2-src.tgz'
-    records.append(download(source, stage / 'icu4c-73_2-src.tgz'))
-    checksums = urlopen(source.rsplit('/', 1)[0] + '/SHASUM512.txt', timeout=120).read().decode()
-    expected = next(line.split()[0] for line in checksums.splitlines() if line.endswith('icu4c-73_2-src.tgz'))
-    assert hashlib.sha512((stage / 'icu4c-73_2-src.tgz').read_bytes()).hexdigest() == expected
-    return records
-
-
 def archived_ubuntu_source(stage, source):
     name, version = source.split('=', 1)
     query = urlencode({'ws.op': 'getPublishedSources', 'source_name': name,
@@ -90,9 +68,8 @@ def enable_ubuntu_sources():
 def linux_sources(stage):
     enable_ubuntu_sources()
     sources = set()
-    qt_plugins = {p.name for p in (Path(os.environ['QT_ROOT_DIR']) / 'plugins').rglob('*.so')}
     for file in Path('build/release/AppDir').rglob('*.so*'):
-        if not file.is_file() or (file.name.startswith('libQt6') or file.name in qt_plugins) or (file.name.startswith('libicu') and '.so.73' in file.name):
+        if not file.is_file():
             continue
         matches = output('dpkg-query', '-S', '*/' + file.name).splitlines()
         package = matches[0].split(': ')[0]
@@ -182,24 +159,38 @@ def rust_sources(stage):
     }, indent=2) + '\n')
 
 
+def nuski_sources(stage):
+    """Capture Nuski source tree and revision when built via FetchContent."""
+    nuski_src = Path('build/release/_deps/nuski-src')
+    if not nuski_src.is_dir():
+        return {'source': 'external-sdk'}
+    target = stage / 'nuski-src'
+    shutil.copytree(nuski_src, target, ignore=shutil.ignore_patterns('.git'))
+    info = {'source': 'fetchcontent', 'directory': 'nuski-src'}
+    if (nuski_src / '.git').exists():
+        info['commit'] = output('git', '-C', str(nuski_src), 'rev-parse', 'HEAD')
+    return info
+
+
 def main():
     destination = Path(sys.argv[1]).resolve()
     name = 'TodoBench-' + output(sys.executable, 'scripts/version.py') + '-' + os.environ['RELEASE_PLATFORM'] + '-dependency-source'
     stage = Path('build') / name
     stage.mkdir(parents=True, exist_ok=True)
     stage = stage.resolve()
-    records = qt_sources(stage)
+    records = []
     system = platform.system()
     if system == 'Linux':
-        records.extend(qt_icu_source(stage))
         linux_sources(stage)
     elif system == 'Windows':
         windows_sources(stage)
     else:
         records.extend(macos_sources(stage))
     rust_sources(stage)
+    nuski_info = nuski_sources(stage)
     provenance = {'commit': output('git', 'rev-parse', 'HEAD'), 'platform': platform.platform(),
-                  'cmake': output('cmake', '--version'), 'qt': '6.8.3', 'downloads': records}
+                  'cmake': output('cmake', '--version'), 'ui_toolkit': 'Nuski',
+                  'nuski': nuski_info, 'downloads': records}
     (stage / 'provenance.json').write_text(json.dumps(provenance, indent=2) + '\n')
     shutil.copy('docs/packaging.md', stage / 'BUILD.md')
     shutil.copytree('packaging/licenses', stage / 'licenses', dirs_exist_ok=True)

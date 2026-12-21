@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
-#include <QDateTime>
+#include "domain/time_types.h"
 
 #include <string>
 #include <unordered_set>
@@ -18,24 +18,24 @@ struct ScheduledReminder {
     std::string task_id;
     std::string occurrence_id;
     std::string reminder_id;
-    QDateTime due_at;
-    QDateTime fire_at;
+    InstantMs due_at;
+    InstantMs fire_at;
 };
 
 struct MissedReminderSummary {
     int count{0};
-    QDateTime earliest;
-    QDateTime latest;
+    InstantMs earliest;
+    InstantMs latest;
 };
 
 std::vector<ScheduledReminder> schedule_reminders(const std::string& task_id,
                                                    const std::string& occurrence_id,
-                                                   const QDateTime& due_at,
+                                                   const InstantMs& due_at,
                                                    const std::vector<ReminderOffset>& reminders);
 std::string reminder_delivery_key(const ScheduledReminder& reminder);
 std::vector<ScheduledReminder> undelivered_reminders(const std::vector<ScheduledReminder>& reminders,
                                                      const std::unordered_set<std::string>& delivered_keys);
 MissedReminderSummary summarize_missed_reminders(const std::vector<ScheduledReminder>& reminders,
-                                                 const QDateTime& now);
+                                                 const InstantMs& now);
 
 }  // namespace todobench

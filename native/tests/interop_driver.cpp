@@ -1,19 +1,28 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include "storage/settings_codec.h"
 #include "storage/workspace_archive.h"
 #include "storage/workspace_scanner.h"
 #include "storage/workspace_store.h"
-#include "storage/settings_codec.h"
-#include <QCoreApplication>
+
+#include <filesystem>
 #include <iostream>
+#include <string>
+#include <variant>
+
 int edit_workspace(const std::filesystem::path& root) {
     const auto snapshot = todobench::WorkspaceScanner{}.scan(root);
-    if (!snapshot.diagnostics.empty()) { std::cerr << snapshot.diagnostics[0].message; return 1; }
+    if (!snapshot.diagnostics.empty()) {
+        std::cerr << snapshot.diagnostics[0].message;
+        return 1;
+    }
     const todobench::WorkspaceStore store(root);
     for (auto [id, task] : snapshot.tasks) {
+        (void)id;
         task.priority = todobench::Priority::High;
         if (store.save_task(task).status != todobench::SaveStatus::Saved) return 1;
     }
     for (auto [id, project] : snapshot.projects) {
+        (void)id;
         project.display_name = "TodoBench edit";
         if (store.save_project(project).status != todobench::SaveStatus::Saved) return 1;
     }
@@ -26,11 +35,18 @@ int edit_workspace(const std::filesystem::path& root) {
 }
 
 int main(int argc, char** argv) {
-    QCoreApplication app(argc, argv);
     if (argc < 3) return 2;
     const std::string mode = argv[1];
-    if (argc == 4 && mode == "export") return todobench::WorkspaceArchive::export_workspace(argv[2], argv[3]).success ? 0 : 1;
-    if (argc == 4 && mode == "import") return todobench::WorkspaceArchive::import_workspace(argv[2], argv[3]).success ? 0 : 1;
+    if (argc == 4 && mode == "export") {
+        const auto result = todobench::WorkspaceArchive::export_workspace(argv[2], argv[3]);
+        if (!result.success) std::cerr << result.error << '\n';
+        return result.success ? 0 : 1;
+    }
+    if (argc == 4 && mode == "import") {
+        const auto result = todobench::WorkspaceArchive::import_workspace(argv[2], argv[3]);
+        if (!result.success) std::cerr << result.error << '\n';
+        return result.success ? 0 : 1;
+    }
     if (mode == "edit") return edit_workspace(argv[2]);
     return 2;
 }

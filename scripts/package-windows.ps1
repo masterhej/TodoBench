@@ -11,7 +11,7 @@ if ($Version -ne (python (Join-Path $PSScriptRoot "version.py"))) { throw "Versi
 New-Item -ItemType Directory -Force -Path $OutputDirectory | Out-Null
 $OutputDirectory = (Resolve-Path $OutputDirectory).Path
 
-cmake --preset release -B $BuildDirectory "-DTODOBENCH_BUNDLE_RUNTIME=ON" "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake"
+cmake --preset release -B $BuildDirectory "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake"
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 cmake --build $BuildDirectory --parallel
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -25,11 +25,9 @@ $Binary = Get-ChildItem -Path $Stage -Recurse -Filter TodoBench.exe | Select-Obj
 if (-not $Binary) { throw "TodoBench.exe was not installed" }
 
 $NativeDlls = Join-Path $BuildDirectory "vcpkg_installed/x64-windows/bin/*.dll"
-Copy-Item $NativeDlls $Binary.DirectoryName
-$Windeploy = Get-Command windeployqt -ErrorAction SilentlyContinue
-if (-not $Windeploy) { throw "windeployqt is required to bundle Qt on Windows" }
-& $Windeploy.Source --release --no-translations $Binary.FullName
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+if (Test-Path $NativeDlls) {
+    Copy-Item $NativeDlls $Binary.DirectoryName
+}
 
 Copy-Item -Recurse (Join-Path $Stage "share/doc/TodoBench") (Join-Path $Binary.DirectoryName "doc")
 Copy-Item (Join-Path $Root "LICENSE") $Binary.DirectoryName

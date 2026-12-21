@@ -1,53 +1,36 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "app/task_schedule_editor.h"
 
+#include <nuski/core/crypto.h>
+#include <nuski/ui/scroll_area.h>
 #include <yaml-cpp/yaml.h>
-
-#include <QCheckBox>
-#include <QComboBox>
-#include <QDialog>
-#include <QScreen>
-#include <QAbstractButton>
-#include <QDialogButtonBox>
-#include <QFormLayout>
-#include <QHBoxLayout>
-#include <QHeaderView>
-#include <QInputDialog>
-#include <QLabel>
-#include <QLocale>
-#include <QMessageBox>
-#include <QPushButton>
-#include <QSpinBox>
-#include <QTableWidget>
-#include <QVBoxLayout>
-#include <QUuid>
 
 #include <algorithm>
 #include <array>
+#include <cmath>
+#include <memory>
 #include <optional>
-#include <vector>
+#include <string_view>
+#include <utility>
 
 namespace todobench {
 namespace {
 
-struct RecurrenceData {
-    bool enabled{false};
-    QString mode{"fixed_calendar"};
-    int interval{1};
-    QString unit{"days"};
-    std::vector<int> weekdays;
-    int month_day{0};
-    int month{0};
-    bool reset_checklist{true};
+constexpr std::array<std::string_view, 2> kModeValues{"fixed_calendar", "after_completion"};
+constexpr std::array<std::string_view, 4> kUnitValues{"days", "weeks", "months", "years"};
+constexpr std::array<std::string_view, 7> kWeekdayNames{"Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"};
+constexpr std::array<std::string_view, 13> kMonthOptions{
+    "Use due date", "January", "February", "March",     "April",   "May",      "June",
+    "July",         "August",  "September", "October", "November", "December",
 };
-
-struct ReminderData {
-    std::string id;
-    int minutes_before{0};
+constexpr std::array<std::string_view, 8> kKnownRecurrenceKeys{
+    "enabled", "mode", "interval", "unit", "weekdays", "month_day", "month", "reset_checklist",
 };
 
 std::optional<YAML::Node> load_yaml(const std::string& text) {
-    if (text.empty() || text == "null") return std::nullopt;
+    if (text.empty() || text == "null") {
+        return std::nullopt;
+    }
     try {
         return YAML::Load(text);
     } catch (const YAML::Exception&) {
@@ -55,302 +38,569 @@ std::optional<YAML::Node> load_yaml(const std::string& text) {
     }
 }
 
-RecurrenceData parse_recurrence_data(const std::string& text) {
-    RecurrenceData value;
-    const auto loaded = load_yaml(text);
-    if (!loaded || !loaded->IsMap()) return value;
-    const auto& node = *loaded;
-    value.enabled = node["enabled"] && node["enabled"].as<bool>();
-    if (node["mode"]) value.mode = QString::fromStdString(node["mode"].as<std::string>());
-    if (node["interval"]) value.interval = std::max(1, node["interval"].as<int>());
-    if (node["unit"]) value.unit = QString::fromStdString(node["unit"].as<std::string>());
-    if (node["month_day"]) value.month_day = node["month_day"].as<int>();
-    if (node["month"]) value.month = node["month"].as<int>();
-    if (node["reset_checklist"]) value.reset_checklist = node["reset_checklist"].as<bool>();
-    if (node["weekdays"] && node["weekdays"].IsSequence()) {
-        for (const auto& day : node["weekdays"]) value.weekdays.push_back(day.as<int>());
+template <class T>
+T read_yaml_field(const YAML::Node& node, const char* key, T fallback) {
+    const auto field = node[key];
+    if (!field || field.IsNull()) {
+        return fallback;
     }
-    return value;
+    try {
+        return field.as<T>();
+    } catch (const YAML::Exception&) {
+        return fallback;
+    }
 }
 
-std::vector<ReminderData> parse_reminder_data(const std::string& text) {
-    std::vector<ReminderData> values;
-    const auto loaded = load_yaml(text);
-    if (!loaded || !loaded->IsSequence()) return values;
-    for (const auto& node : *loaded) {
-        if (!node.IsMap() || !node["minutes_before"]) continue;
-        const auto id = node["id"] ? node["id"].as<std::string>() : std::string{};
-        values.push_back({id, std::max(0, node["minutes_before"].as<int>())});
-    }
-    return values;
-}
-
-QString unit_label(const QString& unit, int interval) {
+std::string unit_label(const std::string& unit, int interval) {
     auto label = unit;
-    if (interval == 1 && label.endsWith('s')) label.chop(1);
+    if (interval == 1 && !label.empty() && label.back() == 's') {
+        label.pop_back();
+    }
     return label;
 }
 
-QString weekday_summary(const std::vector<int>& weekdays) {
-    static const std::array<QString, 7> names{"Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"};
-    QStringList selected;
-    for (const auto day : weekdays) {
-        if (day >= 1 && day <= 7) selected << names[static_cast<size_t>(day - 1)];
+std::string weekday_summary(const std::vector<int>& weekdays) {
+    std::string joined;
+    for (const int day : weekdays) {
+        if (day < 1 || day > 7) {
+            continue;
+        }
+        if (!joined.empty()) {
+            joined += ", ";
+        }
+        joined += kWeekdayNames[static_cast<std::size_t>(day - 1)];
     }
-    return selected.join(", ");
+    return joined;
 }
 
-std::string dump_recurrence(const RecurrenceData& value) {
-    if (!value.enabled) return "null";
+std::string format_quantity_before(int value, std::string_view unit) {
+    std::string out = std::to_string(value) + " ";
+    out += unit;
+    if (value != 1) {
+        out += 's';
+    }
+    out += " before";
+    return out;
+}
+
+std::string reminder_offset_label(int minutes) {
+    if (minutes == 0) {
+        return "At the due time";
+    }
+    if (minutes % 10080 == 0) {
+        return format_quantity_before(minutes / 10080, "week");
+    }
+    if (minutes % 1440 == 0) {
+        return format_quantity_before(minutes / 1440, "day");
+    }
+    if (minutes % 60 == 0) {
+        return format_quantity_before(minutes / 60, "hour");
+    }
+    return format_quantity_before(minutes, "minute");
+}
+
+std::string dump_recurrence(const RecurrenceEditState& state) {
+    if (!state.enabled) {
+        return "null";
+    }
     YAML::Node node;
     node["enabled"] = true;
-    node["mode"] = value.mode.toStdString();
-    node["interval"] = value.interval;
-    node["unit"] = value.unit.toStdString();
-    if (!value.weekdays.empty()) {
-        for (const auto day : value.weekdays) node["weekdays"].push_back(day);
+    node["mode"] = state.mode;
+    node["interval"] = std::max(1, state.interval);
+    node["unit"] = state.unit;
+    for (const int day : state.weekdays) {
+        node["weekdays"].push_back(day);
     }
-    if (value.month_day > 0) node["month_day"] = value.month_day;
-    if (value.month > 0) node["month"] = value.month;
-    node["reset_checklist"] = value.reset_checklist;
+    if (state.month_day > 0) {
+        node["month_day"] = state.month_day;
+    }
+    if (state.month > 0) {
+        node["month"] = state.month;
+    }
+    node["reset_checklist"] = state.reset_checklist;
     return YAML::Dump(node);
 }
 
-std::string dump_reminders(const std::vector<ReminderData>& values) {
+std::string dump_reminders(const std::vector<ReminderEditItem>& items) {
     YAML::Node node(YAML::NodeType::Sequence);
-    for (const auto& value : values) {
+    for (const auto& value : items) {
         YAML::Node item;
-        item["id"] = value.id.empty() ? QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString() : value.id;
-        item["minutes_before"] = value.minutes_before;
+        item["id"] = value.id.empty() ? nuski::core::uuidV4() : value.id;
+        item["minutes_before"] = std::max(0, value.minutes_before);
         node.push_back(item);
     }
     return YAML::Dump(node);
 }
 
-std::string merge_schedule(const std::string& original, const std::string& replacement,
-                           const std::vector<std::string>& known) {
-    const auto old = load_yaml(original);
-    const auto next = load_yaml(replacement);
-    if (!old || !next || !old->IsMap() || !next->IsMap()) return replacement;
-    auto result = YAML::Clone(*old);
-    for (const auto& key : known) result.remove(key);
-    for (const auto& entry : *next) result[entry.first.as<std::string>()] = entry.second;
-    return YAML::Dump(result);
-}
-
-std::string merge_reminders(const std::string& original, const std::string& replacement) {
-    const auto old = load_yaml(original);
-    auto next = load_yaml(replacement);
-    if (!old || !next || !old->IsSequence()) return replacement;
-    for (auto item : *next) {
-        for (const auto& prior : *old) {
-            if (!prior["id"] || prior["id"].as<std::string>() != item["id"].as<std::string>()) continue;
-            for (const auto& entry : prior) {
-                const auto key = entry.first.as<std::string>();
-                if (key != "id" && key != "minutes_before") item[key] = entry.second;
-            }
+void copy_unknown_reminder_fields(const YAML::Node& prior, YAML::Node& item) {
+    for (const auto& entry : prior) {
+        const auto key = entry.first.as<std::string>();
+        if (key != "id" && key != "minutes_before") {
+            item[key] = entry.second;
         }
     }
-    return YAML::Dump(*next);
 }
 
-QString reminder_offset_label(int minutes) {
-    if (minutes == 0) return "At the due time";
-    const auto quantity = [](int value, const QString& unit) {
-        return QString("%1 %2%3 before").arg(value).arg(unit, value == 1 ? QString{} : "s");
-    };
-    if (minutes % 10080 == 0) return quantity(minutes / 10080, "week");
-    if (minutes % 1440 == 0) return quantity(minutes / 1440, "day");
-    if (minutes % 60 == 0) return quantity(minutes / 60, "hour");
-    return quantity(minutes, "minute");
-}
-
-void add_reminder_row(QTableWidget* table, const ReminderData& value) {
-    const auto row = table->rowCount();
-    table->insertRow(row);
-    auto* label = new QTableWidgetItem(reminder_offset_label(value.minutes_before));
-    label->setData(Qt::UserRole, QString::fromStdString(value.id));
-    label->setFlags(label->flags() & ~Qt::ItemIsEditable);
-    auto* minutes = new QTableWidgetItem(QString::number(value.minutes_before));
-    minutes->setTextAlignment(Qt::AlignRight | Qt::AlignVCenter);
-    table->setItem(row, 0, label);
-    table->setItem(row, 1, minutes);
-}
-
-std::vector<ReminderData> reminders_from_table(QTableWidget* table, bool& valid) {
-    std::vector<ReminderData> values;
-    valid = true;
-    for (int row = 0; row < table->rowCount(); ++row) {
-        bool number_ok = false;
-        const auto minutes = table->item(row, 1)->text().toInt(&number_ok);
-        if (!number_ok || minutes < 0) {
-            valid = false;
-            return {};
+void merge_matching_prior_reminder(const YAML::Node& old_seq, YAML::Node& item) {
+    const auto item_id = read_yaml_field<std::string>(item, "id", {});
+    for (const auto& prior : old_seq) {
+        if (!prior.IsMap()) {
+            continue;
         }
-        values.push_back({table->item(row, 0)->data(Qt::UserRole).toString().toStdString(), minutes});
+        if (read_yaml_field<std::string>(prior, "id", {}) == item_id) {
+            copy_unknown_reminder_fields(prior, item);
+        }
     }
-    return values;
+}
+
+template <std::size_t N>
+std::size_t index_of_value(const std::array<std::string_view, N>& values, std::string_view target) {
+    for (std::size_t i = 0; i < N; ++i) {
+        if (values[i] == target) {
+            return i;
+        }
+    }
+    return 0;
+}
+
+template <class WidgetT>
+WidgetT& add_form_row(nuski::ui::FlexBox& parent, std::string label_text,
+                      std::unique_ptr<WidgetT> control) {
+    auto& row = parent.emplace<nuski::ui::FlexBox>(nuski::ui::Direction::Row, 10.f);
+    row.align = nuski::ui::Align::Center;
+    auto& label = row.emplace<nuski::ui::Label>(std::move(label_text), 14.f, false);
+    label.preferred.width = 120.f;
+    label.flexShrink = 0.f;
+    control->flexGrow = 1.f;
+    return static_cast<WidgetT&>(row.add(std::move(control)));
+}
+
+std::vector<std::string> month_option_strings() {
+    std::vector<std::string> result;
+    result.reserve(kMonthOptions.size());
+    for (const auto name : kMonthOptions) {
+        result.emplace_back(name);
+    }
+    return result;
 }
 
 }  // namespace
 
-bool recurrence_enabled(const std::string& yaml) { return parse_recurrence_data(yaml).enabled; }
+RecurrenceEditState parse_recurrence_edit_state(const std::string& yaml) {
+    RecurrenceEditState value;
+    const auto loaded = load_yaml(yaml);
+    if (!loaded || !loaded->IsMap()) {
+        return value;
+    }
+    const auto& node = *loaded;
+    value.enabled = read_yaml_field<bool>(node, "enabled", false);
+    value.mode = read_yaml_field<std::string>(node, "mode", "fixed_calendar");
+    value.interval = std::max(1, read_yaml_field<int>(node, "interval", 1));
+    value.unit = read_yaml_field<std::string>(node, "unit", "days");
+    value.month_day = read_yaml_field<int>(node, "month_day", 0);
+    value.month = read_yaml_field<int>(node, "month", 0);
+    value.reset_checklist = read_yaml_field<bool>(node, "reset_checklist", true);
+    const auto weekdays = node["weekdays"];
+    if (weekdays && weekdays.IsSequence()) {
+        for (const auto& day : weekdays) {
+            try {
+                value.weekdays.push_back(day.as<int>());
+            } catch (const YAML::Exception&) {
+            }
+        }
+    }
+    return value;
+}
 
-QString recurrence_summary(const std::string& yaml) {
-    const auto value = parse_recurrence_data(yaml);
-    if (!value.enabled) return "Does not repeat";
-    const auto prefix = value.mode == "after_completion" ? "After completion: every " : "Every ";
-    const auto cadence = value.interval == 1 ? unit_label(value.unit, 1)
-        : QString("%1 %2").arg(value.interval).arg(unit_label(value.unit, value.interval));
-    auto summary = prefix + cadence;
-    if (value.unit == "weeks" && !value.weekdays.empty()) summary += " on " + weekday_summary(value.weekdays);
-    if (value.unit == "months" && value.month_day > 0) summary += QString(" on day %1").arg(value.month_day);
+std::string apply_recurrence_edit(const std::string& original_yaml,
+                                  const RecurrenceEditState& state) {
+    const auto replacement = dump_recurrence(state);
+    const auto old = load_yaml(original_yaml);
+    const auto next = load_yaml(replacement);
+    if (!old || !next || !old->IsMap() || !next->IsMap()) {
+        return replacement;
+    }
+    auto result = YAML::Clone(*old);
+    for (const auto key : kKnownRecurrenceKeys) {
+        result.remove(std::string(key));
+    }
+    for (const auto& entry : *next) {
+        result[entry.first.as<std::string>()] = entry.second;
+    }
+    return YAML::Dump(result);
+}
+
+std::vector<ReminderEditItem> parse_reminder_edit_items(const std::string& yaml) {
+    std::vector<ReminderEditItem> values;
+    const auto loaded = load_yaml(yaml);
+    if (!loaded || !loaded->IsSequence()) {
+        return values;
+    }
+    for (const auto& node : *loaded) {
+        if (!node.IsMap() || !node["minutes_before"]) {
+            continue;
+        }
+        const auto id = read_yaml_field<std::string>(node, "id", {});
+        const int minutes = std::max(0, read_yaml_field<int>(node, "minutes_before", 0));
+        values.push_back({id, minutes});
+    }
+    return values;
+}
+
+std::string apply_reminders_edit(const std::string& original_yaml,
+                                 const std::vector<ReminderEditItem>& items) {
+    const auto replacement = dump_reminders(items);
+    const auto old = load_yaml(original_yaml);
+    auto next = load_yaml(replacement);
+    if (!old || !next || !old->IsSequence() || !next->IsSequence()) {
+        return replacement;
+    }
+    for (auto item : *next) {
+        merge_matching_prior_reminder(*old, item);
+    }
+    return YAML::Dump(*next);
+}
+
+bool recurrence_enabled(const std::string& yaml) {
+    return parse_recurrence_edit_state(yaml).enabled;
+}
+
+std::string recurrence_summary(const std::string& yaml) {
+    const auto value = parse_recurrence_edit_state(yaml);
+    if (!value.enabled) {
+        return "Does not repeat";
+    }
+    const std::string prefix =
+        value.mode == "after_completion" ? "After completion: every " : "Every ";
+    const std::string cadence =
+        value.interval == 1
+            ? unit_label(value.unit, 1)
+            : std::to_string(value.interval) + " " + unit_label(value.unit, value.interval);
+    std::string summary = prefix + cadence;
+    if (value.unit == "weeks" && !value.weekdays.empty()) {
+        summary += " on " + weekday_summary(value.weekdays);
+    }
+    if (value.unit == "months" && value.month_day > 0) {
+        summary += " on day " + std::to_string(value.month_day);
+    }
     if (value.unit == "years" && value.month > 0 && value.month_day > 0) {
-        summary += QString(" on %1/%2").arg(value.month).arg(value.month_day);
+        summary += " on " + std::to_string(value.month) + "/" + std::to_string(value.month_day);
     }
     return summary;
 }
 
-QString reminders_summary(const std::string& yaml) {
-    const auto values = parse_reminder_data(yaml);
-    if (values.empty()) return "No reminders";
-    if (values.size() == 1) return reminder_offset_label(values.front().minutes_before);
-    return QString("%1 reminders").arg(values.size());
+std::string reminders_summary(const std::string& yaml) {
+    const auto values = parse_reminder_edit_items(yaml);
+    if (values.empty()) {
+        return "No reminders";
+    }
+    if (values.size() == 1) {
+        return reminder_offset_label(values.front().minutes_before);
+    }
+    return std::to_string(values.size()) + " reminders";
 }
 
-void position_schedule_picker(QDialog& dialog, QWidget* anchor) {
-    if (qobject_cast<QAbstractButton*>(anchor) == nullptr) return;
-    dialog.adjustSize();
-    const auto screen = anchor->screen()->availableGeometry();
-    auto position = anchor->mapToGlobal(QPoint(0, anchor->height()));
-    position.setX(std::clamp(position.x(), screen.left(), std::max(screen.left(), screen.right() - dialog.width())));
-    if (position.y() + dialog.height() > screen.bottom()) position.setY(anchor->mapToGlobal(QPoint(0, 0)).y() - dialog.height());
-    position.setY(std::max(screen.top(), position.y()));
-    dialog.move(position);
+RecurrenceEditorDialog::RecurrenceEditorDialog(std::string original_yaml, CivilDate due_date)
+    : ModalDialog("Task recurrence"),
+      original_yaml_(std::move(original_yaml)),
+      due_date_(due_date) {
+    preferred.width = 480.f;
+    const auto initial = parse_recurrence_edit_state(original_yaml_);
+    build_form(initial);
+    build_weekdays(initial);
+    build_footer(initial);
+    sync_validation_warning();
 }
 
-bool edit_recurrence(QWidget* parent, std::string& yaml, const QDate& due_date) {
-    auto value = parse_recurrence_data(yaml);
-    QDialog dialog(parent);
-    dialog.setWindowTitle("Task recurrence");
-    auto* layout = new QVBoxLayout(&dialog);
-    auto* enabled = new QCheckBox("Repeat this task", &dialog);
-    enabled->setChecked(value.enabled);
-    layout->addWidget(enabled);
-    auto* form = new QFormLayout;
-    auto* mode = new QComboBox(&dialog);
-    mode->addItem("On a fixed calendar", "fixed_calendar");
-    mode->addItem("After completion", "after_completion");
-    mode->setCurrentIndex(std::max(0, mode->findData(value.mode)));
-    auto* interval = new QSpinBox(&dialog);
-    interval->setRange(1, 999);
-    interval->setValue(value.interval);
-    auto* unit = new QComboBox(&dialog);
-    unit->addItem("Days", "days");
-    unit->addItem("Weeks", "weeks");
-    unit->addItem("Months", "months");
-    unit->addItem("Years", "years");
-    unit->setCurrentIndex(std::max(0, unit->findData(value.unit)));
-    auto* month_day = new QSpinBox(&dialog);
-    month_day->setRange(0, 31);
-    month_day->setSpecialValueText("Use due date");
-    month_day->setValue(value.month_day);
-    auto* month = new QComboBox(&dialog);
-    month->addItem("Use due date", 0);
-    for (int index = 1; index <= 12; ++index) month->addItem(QLocale().monthName(index), index);
-    month->setCurrentIndex(std::max(0, month->findData(value.month)));
-    form->addRow("Schedule", mode);
-    form->addRow("Every", interval);
-    form->addRow("Unit", unit);
-    form->addRow("Day of month", month_day);
-    form->addRow("Month", month);
-    layout->addLayout(form);
-    auto* weekday_row = new QWidget(&dialog);
-    auto* weekdays = new QHBoxLayout(weekday_row);
-    weekdays->setContentsMargins(0, 0, 0, 0);
-    const std::array<QString, 7> names{"Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"};
-    std::array<QCheckBox*, 7> day_boxes{};
-    for (size_t index = 0; index < day_boxes.size(); ++index) {
-        day_boxes[index] = new QCheckBox(names[index], weekday_row);
-        day_boxes[index]->setChecked(std::find(value.weekdays.begin(), value.weekdays.end(), static_cast<int>(index + 1)) != value.weekdays.end());
-        weekdays->addWidget(day_boxes[index]);
-    }
-    layout->addWidget(new QLabel("Repeat on (weekly schedules)", &dialog));
-    layout->addWidget(weekday_row);
-    auto* reset = new QCheckBox("Reset completed Markdown checklist items for the next occurrence", &dialog);
-    reset->setChecked(value.reset_checklist);
-    layout->addWidget(reset);
-    auto* due_note = new QLabel(due_date.isValid() ? QString("Current due date: %1").arg(due_date.toString(Qt::ISODate))
-                                                   : "Set a due date before enabling recurrence.", &dialog);
-    due_note->setWordWrap(true);
-    layout->addWidget(due_note);
-    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
-    layout->addWidget(buttons);
-    QObject::connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
-    QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
-    position_schedule_picker(dialog, parent);
-    if (dialog.exec() != QDialog::Accepted) return false;
-    if (enabled->isChecked() && !due_date.isValid()) {
-        QMessageBox::warning(parent, "Recurrence", "Set a valid due date before enabling recurrence.");
-        return false;
-    }
-    value.enabled = enabled->isChecked();
-    value.mode = mode->currentData().toString();
-    value.interval = interval->value();
-    value.unit = unit->currentData().toString();
-    value.month_day = month_day->value();
-    value.month = month->currentData().toInt();
-    value.reset_checklist = reset->isChecked();
-    value.weekdays.clear();
-    for (size_t index = 0; index < day_boxes.size(); ++index) {
-        if (day_boxes[index]->isChecked()) value.weekdays.push_back(static_cast<int>(index + 1));
-    }
-    yaml = merge_schedule(yaml, dump_recurrence(value),
-        {"enabled", "mode", "interval", "unit", "weekdays", "month_day", "month", "reset_checklist"});
-    return true;
+void RecurrenceEditorDialog::build_form(const RecurrenceEditState& initial) {
+    enabled_ = &body.emplace<nuski::ui::CheckBox>("Repeat this task", initial.enabled);
+    enabled_->semanticId = "recurrence_editor/enabled";
+    keep(enabled_->toggled.connect(nuski::WeakRef<RecurrenceEditorDialog>(*this),
+                                         [](RecurrenceEditorDialog& dialog, bool) {
+                                             dialog.sync_validation_warning();
+                                         }));
+
+    auto mode = std::make_unique<nuski::ui::ComboBox>(
+        std::vector<std::string>{"On a fixed calendar", "After completion"},
+        index_of_value(kModeValues, initial.mode));
+    mode->semanticId = "recurrence_editor/mode";
+    mode_combo_ = &add_form_row(body, "Schedule", std::move(mode));
+
+    auto interval = std::make_unique<nuski::ui::SpinBox>(1.0, 999.0, double(initial.interval), 1.0, 0);
+    interval->semanticId = "recurrence_editor/interval";
+    interval_spin_ = &add_form_row(body, "Every", std::move(interval));
+
+    auto unit = std::make_unique<nuski::ui::ComboBox>(
+        std::vector<std::string>{"Days", "Weeks", "Months", "Years"},
+        index_of_value(kUnitValues, initial.unit));
+    unit->semanticId = "recurrence_editor/unit";
+    unit_combo_ = &add_form_row(body, "Unit", std::move(unit));
+
+    auto month_day = std::make_unique<nuski::ui::SpinBox>(
+        0.0, 31.0, double(std::clamp(initial.month_day, 0, 31)), 1.0, 0);
+    month_day->semanticId = "recurrence_editor/month_day";
+    month_day->tooltip = "0 uses the task due date";
+    month_day_spin_ = &add_form_row(body, "Day of month", std::move(month_day));
+
+    const auto month_idx = static_cast<std::size_t>(std::clamp(initial.month, 0, 12));
+    auto month = std::make_unique<nuski::ui::ComboBox>(month_option_strings(), month_idx);
+    month->semanticId = "recurrence_editor/month";
+    month_combo_ = &add_form_row(body, "Month", std::move(month));
 }
 
-bool edit_reminders(QWidget* parent, std::string& yaml) {
-    QDialog dialog(parent);
-    dialog.setWindowTitle("Task reminders");
-    dialog.resize(480, 360);
-    auto* layout = new QVBoxLayout(&dialog);
-    layout->addWidget(new QLabel("TodoBench sends these reminders relative to 09:00 on the task due date.", &dialog));
-    auto* table = new QTableWidget(0, 2, &dialog);
-    table->setHorizontalHeaderLabels({"When", "Minutes before"});
-    table->horizontalHeader()->setStretchLastSection(true);
-    for (const auto& value : parse_reminder_data(yaml)) add_reminder_row(table, value);
-    layout->addWidget(table, 1);
-    auto* actions = new QHBoxLayout;
-    auto* add = new QPushButton("Add…", &dialog);
-    auto* remove = new QPushButton("Remove", &dialog);
-    actions->addWidget(add);
-    actions->addWidget(remove);
-    actions->addStretch(1);
-    layout->addLayout(actions);
-    QObject::connect(add, &QPushButton::clicked, &dialog, [table, &dialog] {
-        bool accepted = false;
-        const auto minutes = QInputDialog::getInt(&dialog, "Add reminder", "Minutes before due time", 60, 0, 525600, 10, &accepted);
-        if (accepted) add_reminder_row(table, {{}, minutes});
-    });
-    QObject::connect(remove, &QPushButton::clicked, &dialog, [table] {
-        const auto row = table->currentRow();
-        if (row >= 0) table->removeRow(row);
-    });
-    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
-    layout->addWidget(buttons);
-    QObject::connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
-    QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
-    position_schedule_picker(dialog, parent);
-    if (dialog.exec() != QDialog::Accepted) return false;
-    bool valid = false;
-    const auto values = reminders_from_table(table, valid);
-    if (!valid) {
-        QMessageBox::warning(parent, "Reminders", "Every reminder must use a nonnegative number of minutes.");
-        return false;
+void RecurrenceEditorDialog::build_weekdays(const RecurrenceEditState& initial) {
+    body.emplace<nuski::ui::Label>("Repeat on (weekly schedules)", 13.f, true);
+    auto& row = body.emplace<nuski::ui::FlexBox>(nuski::ui::Direction::Row, 4.f);
+    row.wrap = true;
+    for (std::size_t i = 0; i < weekday_checks_.size(); ++i) {
+        const int iso_day = static_cast<int>(i + 1);
+        const bool checked =
+            std::find(initial.weekdays.begin(), initial.weekdays.end(), iso_day) !=
+            initial.weekdays.end();
+        auto& box = row.emplace<nuski::ui::CheckBox>(std::string(kWeekdayNames[i]), checked);
+        box.semanticId = "recurrence_editor/weekday_" + std::to_string(iso_day);
+        weekday_checks_[i] = &box;
     }
-    yaml = merge_reminders(yaml, dump_reminders(values));
-    return true;
+}
+
+void RecurrenceEditorDialog::build_footer(const RecurrenceEditState& initial) {
+    reset_check_ = &body.emplace<nuski::ui::CheckBox>(
+        "Reset completed Markdown checklist items for the next occurrence", initial.reset_checklist);
+    reset_check_->semanticId = "recurrence_editor/reset_checklist";
+
+    const std::string note_text = due_date_.valid()
+                                      ? "Current due date: " + due_date_.format_iso_date()
+                                      : "Set a due date before enabling recurrence.";
+    auto& due_note = body.emplace<nuski::ui::Label>(note_text, 13.f, true);
+    due_note.wordWrap = true;
+    due_note.semanticId = "recurrence_editor/due_note";
+
+    validation_warning_ = &body.emplace<nuski::ui::StatusPill>(
+        "Set a valid due date before enabling recurrence.", nuski::ui::StatusPill::Tone::Warning);
+    validation_warning_->semanticId = "recurrence_editor/validation_warning";
+    validation_warning_->visible = false;
+
+    auto& cancel = buttonBar.emplace<nuski::ui::Button>("Cancel", nuski::ui::ButtonVariant::Ghost);
+    cancel.semanticId = "recurrence_editor/cancel";
+    keep(cancel.clicked.connect(nuski::WeakRef<RecurrenceEditorDialog>(*this),
+                                &RecurrenceEditorDialog::reject));
+
+    auto& ok = buttonBar.emplace<nuski::ui::Button>("OK", nuski::ui::ButtonVariant::Primary);
+    ok.semanticId = "recurrence_editor/ok";
+    keep(ok.clicked.connect(nuski::WeakRef<RecurrenceEditorDialog>(*this),
+                            &RecurrenceEditorDialog::try_save));
+}
+
+void RecurrenceEditorDialog::sync_validation_warning() {
+    if (validation_warning_ == nullptr || enabled_ == nullptr) {
+        return;
+    }
+    validation_warning_->visible = enabled_->states.checked && !due_date_.valid();
+}
+
+RecurrenceEditState RecurrenceEditorDialog::current_state() const {
+    RecurrenceEditState state;
+    state.enabled = enabled_->states.checked;
+    state.mode = std::string(kModeValues[std::min(mode_combo_->currentIndex(), kModeValues.size() - 1)]);
+    state.interval = std::max(1, static_cast<int>(std::llround(interval_spin_->value())));
+    state.unit = std::string(kUnitValues[std::min(unit_combo_->currentIndex(), kUnitValues.size() - 1)]);
+    state.month_day = std::clamp(static_cast<int>(std::llround(month_day_spin_->value())), 0, 31);
+    state.month = std::clamp(static_cast<int>(month_combo_->currentIndex()), 0, 12);
+    state.reset_checklist = reset_check_->states.checked;
+    for (std::size_t i = 0; i < weekday_checks_.size(); ++i) {
+        if (weekday_checks_[i]->states.checked) {
+            state.weekdays.push_back(static_cast<int>(i + 1));
+        }
+    }
+    return state;
+}
+
+void RecurrenceEditorDialog::try_save() {
+    const auto state = current_state();
+    if (state.enabled && !due_date_.valid()) {
+        if (validation_warning_ != nullptr) {
+            validation_warning_->visible = true;
+        }
+        return;
+    }
+    if (validation_warning_ != nullptr) {
+        validation_warning_->visible = false;
+    }
+    const auto updated = apply_recurrence_edit(original_yaml_, state);
+    saved.emit(updated);
+    accept();
+}
+
+bool RecurrenceEditorDialog::onKey(const nuski::ui::KeyEvent& event, nuski::ui::UiContext& ctx) {
+    if (!event.pressed) return false;
+    if (event.key == nuski::window::Key::Return) {
+        try_save();
+        return true;
+    }
+    return ModalDialog::onKey(event, ctx);
+}
+
+RemindersEditorDialog::RemindersEditorDialog(std::string original_yaml)
+    : ModalDialog("Task reminders"),
+      original_yaml_(std::move(original_yaml)),
+      items_(parse_reminder_edit_items(original_yaml_)) {
+    preferred.width = 480.f;
+    build_body();
+    build_buttons();
+    rebuild_rows();
+}
+
+void RemindersEditorDialog::build_body() {
+    auto& intro = body.emplace<nuski::ui::Label>(
+        "TodoBench sends these reminders relative to 09:00 on the task due date.", 13.f, true);
+    intro.wordWrap = true;
+
+    auto& scroll = body.emplace<nuski::ui::ScrollArea>();
+    scroll.preferred.height = 180.f;
+    scroll.minSize = {0.f, 120.f};
+    scroll.flexGrow = 1.f;
+    rows_box_ = &scroll.emplace<nuski::ui::FlexBox>(nuski::ui::Direction::Column, 6.f, 4.f);
+
+    auto& actions = body.emplace<nuski::ui::FlexBox>(nuski::ui::Direction::Row, 8.f);
+    auto& add_btn = actions.emplace<nuski::ui::Button>("Add...", nuski::ui::ButtonVariant::Tonal);
+    add_btn.semanticId = "reminders_editor/add";
+    keep(add_btn.clicked.connect(nuski::WeakRef<RemindersEditorDialog>(*this),
+                                 [](RemindersEditorDialog& dialog) { dialog.add_reminder(60); }));
+
+    remove_button_ = &actions.emplace<nuski::ui::Button>("Remove", nuski::ui::ButtonVariant::Ghost);
+    remove_button_->semanticId = "reminders_editor/remove";
+    keep(remove_button_->clicked.connect(nuski::WeakRef<RemindersEditorDialog>(*this),
+                                         &RemindersEditorDialog::remove_selected_reminder));
+}
+
+void RemindersEditorDialog::build_buttons() {
+    auto& cancel = buttonBar.emplace<nuski::ui::Button>("Cancel", nuski::ui::ButtonVariant::Ghost);
+    cancel.semanticId = "reminders_editor/cancel";
+    keep(cancel.clicked.connect(nuski::WeakRef<RemindersEditorDialog>(*this),
+                                &RemindersEditorDialog::reject));
+
+    auto& ok = buttonBar.emplace<nuski::ui::Button>("OK", nuski::ui::ButtonVariant::Primary);
+    ok.semanticId = "reminders_editor/ok";
+    keep(ok.clicked.connect(nuski::WeakRef<RemindersEditorDialog>(*this),
+                            &RemindersEditorDialog::try_save));
+}
+
+void RemindersEditorDialog::rebuild_rows() {
+    row_connections_.clear();
+    while (!rows_box_->children().empty()) {
+        rows_box_->take(*rows_box_->children().back());
+    }
+    row_buttons_.clear();
+    if (items_.empty()) {
+        selected_index_ = 0;
+        rows_box_->emplace<nuski::ui::Label>("No reminders", 13.f, true);
+        remove_button_->states.enabled = false;
+        return;
+    }
+    selected_index_ = std::min(selected_index_, items_.size() - 1);
+    remove_button_->states.enabled = true;
+    for (std::size_t i = 0; i < items_.size(); ++i) {
+        auto& row = rows_box_->emplace<nuski::ui::FlexBox>(nuski::ui::Direction::Row, 8.f);
+        row.align = nuski::ui::Align::Center;
+
+        auto& label_btn = row.emplace<nuski::ui::Button>(
+            reminder_offset_label(items_[i].minutes_before), nuski::ui::ButtonVariant::Ghost);
+        label_btn.centered = false;
+        label_btn.flexGrow = 1.f;
+        label_btn.states.selected = (i == selected_index_);
+        label_btn.semanticId = "reminders_editor/row_" + std::to_string(i);
+        row_buttons_.push_back(&label_btn);
+        row_connections_.push_back(label_btn.clicked.connect(
+            nuski::WeakRef<RemindersEditorDialog>(*this),
+            [i](RemindersEditorDialog& dialog) { dialog.select_row(i); }));
+
+        auto& spin = row.emplace<nuski::ui::SpinBox>(
+            0.0, 525600.0, double(std::clamp(items_[i].minutes_before, 0, 525600)), 10.0, 0);
+        spin.preferred.width = 132.f;
+        spin.flexShrink = 0.f;
+        spin.semanticId = "reminders_editor/minutes_" + std::to_string(i);
+        row_connections_.push_back(spin.valueChanged.connect(
+            nuski::WeakRef<RemindersEditorDialog>(*this),
+            [i](RemindersEditorDialog& dialog, double value) {
+                if (i >= dialog.items_.size()) {
+                    return;
+                }
+                const int minutes = std::max(0, static_cast<int>(std::llround(value)));
+                dialog.items_[i].minutes_before = minutes;
+                if (i < dialog.row_buttons_.size()) {
+                    dialog.row_buttons_[i]->accessibleName = reminder_offset_label(minutes);
+                }
+            }));
+    }
+}
+
+void RemindersEditorDialog::select_row(std::size_t index) {
+    if (index >= row_buttons_.size()) {
+        return;
+    }
+    selected_index_ = index;
+    for (std::size_t i = 0; i < row_buttons_.size(); ++i) {
+        row_buttons_[i]->states.selected = (i == selected_index_);
+    }
+}
+
+void RemindersEditorDialog::add_reminder(int minutes_before) {
+    items_.push_back({{}, std::max(0, minutes_before)});
+    selected_index_ = items_.size() - 1;
+    rebuild_rows();
+}
+
+void RemindersEditorDialog::remove_selected_reminder() {
+    if (items_.empty() || selected_index_ >= items_.size()) {
+        return;
+    }
+    items_.erase(items_.begin() + static_cast<std::ptrdiff_t>(selected_index_));
+    if (!items_.empty() && selected_index_ >= items_.size()) {
+        selected_index_ = items_.size() - 1;
+    }
+    rebuild_rows();
+}
+
+void RemindersEditorDialog::try_save() {
+    const auto updated = apply_reminders_edit(original_yaml_, items_);
+    saved.emit(updated);
+    accept();
+}
+
+bool RemindersEditorDialog::onKey(const nuski::ui::KeyEvent& event, nuski::ui::UiContext& ctx) {
+    if (!event.pressed) return false;
+    if (event.key == nuski::window::Key::Return) {
+        try_save();
+        return true;
+    }
+    return ModalDialog::onKey(event, ctx);
+}
+
+RecurrenceEditorDialog& open_recurrence_editor(nuski::ui::OverlayStack& overlays,
+                                               nuski::ui::UiContext& ctx,
+                                               std::string yaml,
+                                               CivilDate due_date,
+                                               std::function<void(std::string)> on_saved) {
+    auto dialog = std::make_unique<RecurrenceEditorDialog>(std::move(yaml), due_date);
+    dialog->semanticId = "recurrence_editor";
+    auto& ref = static_cast<RecurrenceEditorDialog&>(overlays.push(std::move(dialog), ctx));
+    if (on_saved) {
+        ref.keep(ref.saved.connect(std::move(on_saved)));
+    }
+    return ref;
+}
+
+RemindersEditorDialog& open_reminders_editor(nuski::ui::OverlayStack& overlays,
+                                             nuski::ui::UiContext& ctx,
+                                             std::string yaml,
+                                             std::function<void(std::string)> on_saved) {
+    auto dialog = std::make_unique<RemindersEditorDialog>(std::move(yaml));
+    dialog->semanticId = "reminders_editor";
+    auto& ref = static_cast<RemindersEditorDialog&>(overlays.push(std::move(dialog), ctx));
+    if (on_saved) {
+        ref.keep(ref.saved.connect(std::move(on_saved)));
+    }
+    return ref;
 }
 
 }  // namespace todobench

@@ -12,7 +12,7 @@ import tempfile
 
 
 def stop(pid):
-    if not pid:
+    if not pid or pid <= 0:
         return
     try:
         os.kill(pid, signal.SIGTERM)
@@ -29,8 +29,11 @@ def stop(pid):
 
 def capture_failure(pid, directory, started):
     if pid:
-        subprocess.run(['/usr/bin/sample', str(pid), '2', '-file', str(directory / 'sample.txt')],
-                       capture_output=True, timeout=10, check=False)
+        try:
+            subprocess.run(['/usr/bin/sample', str(pid), '2', '-file', str(directory / 'sample.txt')],
+                           capture_output=True, timeout=10, check=False)
+        except subprocess.TimeoutExpired:
+            pass
     crashes = directory / 'crashes'
     crashes.mkdir(exist_ok=True)
     for root in [Path.home() / 'Library/Logs/DiagnosticReports', Path('/Library/Logs/DiagnosticReports')]:
@@ -56,7 +59,7 @@ def launch(helper, bundle, state, directory, arguments, expected):
             if report.exists():
                 result = json.loads(report.read_text())
                 assert result['ready'] and result['state'] == expected, result
-                assert result['platform'] == 'cocoa', result
+                assert result['platform'] == 'macos', result
                 return pid, result
             time.sleep(0.1)
         raise TimeoutError('No visible, responsive native application after 30 seconds')
@@ -98,7 +101,7 @@ def verify(bundle, artifacts):
         stop(primary)
         primary, _ = launch(helper, bundle, state, artifacts / 'restore-test-workspace', [str(workspace)], 'workspace')
         stop(primary)
-        # A successful explicit launch persists the workspace in the isolated QSettings.
+        # A successful explicit launch persists the workspace in the isolated machine state.
         workspace.rename(artifacts / 'unavailable-workspace')
         primary, _ = launch(helper, bundle, state, artifacts / 'missing-workspace', [], 'onboarding')
         stop(primary)

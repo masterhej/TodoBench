@@ -1,16 +1,25 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "domain/project_filter_labels.h"
 #include "domain/filter.h"
+#include "domain/model.h"
 
-#include <QString>
-#include <QUuid>
+#include <nuski/core/unicode_norm.h>
+
 #include <algorithm>
+#include <cctype>
 #include <unordered_set>
 
 namespace todobench {
 namespace {
 std::string normalized(const std::string& value) {
-    return QString::fromStdString(value).normalized(QString::NormalizationForm_KC).toCaseFolded().toStdString();
+    if (nuski::core::isValidUtf8(value)) {
+        return nuski::core::caseFold(nuski::core::normalizeNfkc(value));
+    }
+    std::string fallback = value;
+    for (char& ch : fallback) {
+        if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch + ('a' - 'A'));
+    }
+    return fallback;
 }
 
 std::string project_path(const std::string& id,
@@ -59,7 +68,7 @@ std::string ProjectFilterLabels::display_expression(const std::string& expressio
             const auto id = token.substr(8);
             const auto found = labels_.find(id);
             if (found != labels_.end()) token = "project:" + found->second;
-            else if (!QUuid(QString::fromStdString(id)).isNull()) token = "project:" + add_label(id, "Missing project");
+            else if (is_valid_uuid(id)) token = "project:" + add_label(id, "Missing project");
         }
         append_token(result, token);
     }

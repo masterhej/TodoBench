@@ -2,8 +2,7 @@
 #pragma once
 
 #include "domain/model.h"
-
-#include <QDate>
+#include "domain/time_types.h"
 
 #include <optional>
 #include <string>
@@ -32,10 +31,10 @@ struct FormattingRule {
 };
 
 bool formatting_rule_matches(const FormattingRule& rule, const TaskRecord& task,
-                             const QDate& today);
+                             const CivilDate& today);
 FormattingAppearance evaluate_formatting_rules(const TaskRecord& task,
                                                const std::vector<FormattingRule>& rules,
-                                               const QDate& today);
+                                               const CivilDate& today);
 std::vector<FormattingRule> default_formatting_rules();
 
 }  // namespace todobench

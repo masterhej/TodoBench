@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "storage/workspace_lock.h"
 
-#include <QString>
-
 namespace todobench {
 
 bool WorkspaceLock::try_acquire(const std::filesystem::path& root, std::string& error) {
@@ -14,9 +12,8 @@ bool WorkspaceLock::try_acquire(const std::filesystem::path& root, std::string& 
         error = fs_error.message();
         return false;
     }
-    lock_ = std::make_unique<QLockFile>(QString::fromStdString((directory / "workspace.lock").string()));
-    lock_->setStaleLockTime(30000);
-    if (lock_->tryLock(100)) return true;
+    lock_ = std::make_unique<nuski::core::FileLock>(directory / "workspace.lock");
+    if (lock_->lock(100)) return true;
     error = "workspace is already open in another TodoBench process";
     lock_.reset();
     return false;

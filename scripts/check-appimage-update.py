@@ -10,7 +10,7 @@ import tempfile
 
 def verify(appimage):
     architecture = appimage.stem.rsplit('-', 1)[1]
-    expected = f'gh-releases-zsync|Alex9001|TodoBench|latest|TodoBench-*-{architecture}.AppImage.zsync'
+    expected = f'gh-releases-zsync|masterhej|TodoBench|latest|TodoBench-*-{architecture}.AppImage.zsync'
     runtime_env = {key: value for key, value in os.environ.items() if key != 'APPIMAGE_EXTRACT_AND_RUN'}
     actual = subprocess.check_output([str(appimage.resolve()), '--appimage-updateinformation'],
                                      text=True, env=runtime_env).strip()

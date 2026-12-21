@@ -4,7 +4,7 @@
 #include "storage/front_matter_codec.h"
 #include "storage/command_transaction.h"
 
-#include <QSaveFile>
+#include <nuski/core/fs.h>
 
 #include <algorithm>
 #include <fstream>
@@ -27,12 +27,9 @@ HistoryResult HistoryStore::snapshot_branch(const std::vector<TaskRecord>& tasks
             transaction->write(file, serialize_task_markdown(task));
             continue;
         }
-        QSaveFile output(QString::fromStdString(file.string()));
-        if (!output.open(QIODevice::WriteOnly)) return {false, file, output.errorString().toStdString()};
-        const auto content = serialize_task_markdown(task);
-        if (output.write(QByteArray::fromStdString(content)) != static_cast<qint64>(content.size()) || !output.commit()) {
-            return {false, file, output.errorString().toStdString()};
-        }
+        std::string message;
+        if (!nuski::core::AtomicFile::write(file, serialize_task_markdown(task), &message, true))
+            return {false, file, message};
     }
     return {true, directory, {}};
 }

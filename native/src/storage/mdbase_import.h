@@ -3,9 +3,8 @@
 
 #include "storage/mdbase_transfer.h"
 
-#include <QJsonDocument>
-#include <QJsonObject>
 #include <filesystem>
+#include <nuski/core/json.h>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -25,13 +24,13 @@ struct DiscoveredTypeInfo {
     bool has_unique_triple{false};
     std::vector<std::string> link_fields; // keys under collection.links
     size_t record_count{0};              // enumerated via query
-    QJsonObject raw_frontmatter;         // x-todobench etc for own-profile detection
+    nuski::core::JsonValue::Object raw_frontmatter;  // x-todobench etc for own-profile detection
 };
 
 struct CollectionInspection {
     bool valid{false}; // false when collection-level config/type errors
     std::filesystem::path collection_root; // same as snapshot frozen root
-    QJsonObject config;                        // mdbase.yaml settings as JSON
+    nuski::core::JsonValue::Object config;  // mdbase.yaml settings as JSON
     std::string timezone;                      // settings.timezone or "UTC"
     std::string id_field;                      // settings.id_field (usually "id")
     std::vector<DiscoveredTypeInfo> types;
@@ -92,14 +91,14 @@ struct StatusValueMap {
     std::unordered_map<std::string, std::string> scalar_to_native;
 
     // Helper to lookup.
-    std::optional<std::string> lookup(const QJsonValue& v) const;
-    void put_for_json_value(const QJsonValue& v, const std::string& native);
+    std::optional<std::string> lookup(const nuski::core::JsonValue& v) const;
+    void put_for_json_value(const nuski::core::JsonValue& v, const std::string& native);
 };
 
 struct PriorityValueMap {
     std::unordered_map<std::string, std::string> scalar_to_native; // none/low/normal/high/urgent
-    std::optional<std::string> lookup(const QJsonValue& v) const;
-    void put_for_json_value(const QJsonValue& v, const std::string& native);
+    std::optional<std::string> lookup(const nuski::core::JsonValue& v) const;
+    void put_for_json_value(const nuski::core::JsonValue& v, const std::string& native);
 };
 
 // Aggregate mapping across selected types.
@@ -141,8 +140,8 @@ struct PreviewRecord {
     bool is_task{true}; // true => TaskRecord, false => ProjectRecord (resolved from TypeMapping.as_task)
 
     // Original persisted fields (raw JSON frontmatter + body bytes hash)
-    QJsonObject persisted;        // raw persisted frontmatter
-    QJsonObject effective;        // read_defaults applied
+    nuski::core::JsonValue::Object persisted;  // raw persisted frontmatter
+    nuski::core::JsonValue::Object effective;  // read_defaults applied
     std::string body;
     std::string persisted_hash_hex; // sha256 of original file bytes
 
@@ -224,10 +223,9 @@ TransferPreview build_transfer_preview(const TransferSnapshot& snapshot,
 ImportMapping make_own_profile_mapping(const CollectionInspection& inspection);
 
 // Helpers used by mapping UI: observed values for a type/field (deduped scalars), and field suggestions.
-std::vector<QJsonValue> observed_field_values(const CollectionInspection& inspection,
-                                               const TransferSnapshot& snapshot,
-                                               const std::string& type_name,
-                                               const std::string& json_pointer);
+std::vector<nuski::core::JsonValue> observed_field_values(
+    const CollectionInspection& inspection, const TransferSnapshot& snapshot,
+    const std::string& type_name, const std::string& json_pointer);
 
 // Stable hash for snapshot staleness (inventory hash).
 std::string snapshot_identity_hash(const TransferSnapshot& snapshot);

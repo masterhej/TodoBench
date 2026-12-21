@@ -2,38 +2,27 @@
 #include "storage/mdbase_graph.h"
 #include "storage/directory_names.h"
 
-#include "storage/mdbase_import.h"
-#include "domain/model.h"
-
-#include <QCryptographicHash>
-#include <QByteArray>
+#include <nuski/core/crypto.h>
 
 #include <algorithm>
+#include <map>
 #include <set>
 #include <unordered_map>
 #include <unordered_set>
 
 namespace todobench::mdbase_transfer {
-namespace {
-std::string deterministic_uuid(const std::string& seed){
-    auto hex = QCryptographicHash::hash(QByteArray::fromStdString(seed), QCryptographicHash::Sha256).toHex().toStdString();
-    std::string h = hex.substr(0,32);
-    std::string uuid = h.substr(0,8)+"-"+h.substr(8,4)+"-"+h.substr(12,4)+"-"+h.substr(16,4)+"-"+h.substr(20,12);
-    // Force UUID v4 / RFC4122 variant so is_valid_uuid accepts deterministic ids (constraint requires [1-5] and [89ab])
-    if(uuid.size()==36){
-        uuid[14]='4';
-        char c = uuid[19];
-        // map to 8..b variant (8,9,a,b)
-        int v = 0;
-        if(c>='0' && c<='9') v = c - '0';
-        else if(c>='a' && c<='f') v = 10 + (c - 'a');
-        else if(c>='A' && c<='F') v = 10 + (c - 'A');
-        const char variant[4] = {'8','9','a','b'};
-        uuid[19] = variant[v % 4];
-    }
+std::string deterministic_uuid(std::string_view seed) {
+    const auto hex = nuski::core::sha256Hex(seed);
+    std::string uuid = hex.substr(0, 8) + "-" + hex.substr(8, 4) + "-" + hex.substr(12, 4) +
+                       "-" + hex.substr(16, 4) + "-" + hex.substr(20, 12);
+    // Set the UUID version and variant while keeping the low two bits of the nibble.
+    uuid[14] = '4';
+    const int nibble = uuid[19] <= '9' ? uuid[19] - '0' : uuid[19] - 'a' + 10;
+    uuid[19] = "89ab"[nibble & 3];
     return uuid;
 }
 
+namespace {
 using RecordIndex = std::unordered_map<std::string, const PreviewRecord*>;
 using PathMap = std::unordered_map<std::string, std::string>;
 

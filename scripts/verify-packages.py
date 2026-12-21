@@ -24,9 +24,7 @@ def smoke(binary, state):
     for variable, name in [('XDG_CONFIG_HOME', 'config'), ('XDG_DATA_HOME', 'data'), ('XDG_CACHE_HOME', 'cache'), ('TMPDIR', 'tmp')]:
         (state / name).mkdir(exist_ok=True)
         env[variable] = str(state / name)
-    env.update(QT_QPA_PLATFORM='offscreen', APPIMAGE_EXTRACT_AND_RUN='1')
-    if os.name == 'nt':
-        env['QT_QPA_FONTDIR'] = str(Path(os.environ['WINDIR']) / 'Fonts')
+    env.update(TODOBENCH_HEADLESS='1', APPIMAGE_EXTRACT_AND_RUN='1')
     assert 'TodoBench' in run(str(binary), '--version', env=env)
     fixture = Path(__file__).resolve().parents[1] / 'docs/fixtures/workspace-v1'
     workspace = state / 'workspace'
@@ -106,7 +104,7 @@ def verify_archive(package, stage):
         with tarfile.open(package) as archive:
             archive.extractall(extracted, filter='data')
         binary = next(extracted.glob('*/TodoBench'))
-        assert list(extracted.rglob('libQt6Core.so*')), 'Qt runtime missing from portable archive'
+        assert not list(extracted.rglob('libQt6*')), 'Unexpected Qt runtime in Nuski portable archive'
     else:
         run('ditto', '-x', '-k', str(package), str(extracted)) if platform.system() == 'Darwin' else zipfile.ZipFile(package).extractall(extracted)
         if platform.system() == 'Darwin':
@@ -115,7 +113,7 @@ def verify_archive(package, stage):
             return
         else:
             binary = next(extracted.rglob('TodoBench.exe'))
-            assert (binary.parent / 'Qt6Core.dll').is_file()
+            assert not (binary.parent / 'Qt6Core.dll').exists(), 'Unexpected Qt runtime in Windows archive'
     smoke(binary, stage)
 
 

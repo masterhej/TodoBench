@@ -6,23 +6,32 @@
 #include "storage/attachment_store.h"
 #include "storage/recovery_journal.h"
 #include "domain/recurrence.h"
+#include "domain/time_types.h"
 
+#include <nuski/core/crypto.h>
 #include <yaml-cpp/yaml.h>
-
-#include <QDateTime>
-#include <QTimeZone>
-#include <QUuid>
 
 #include <algorithm>
 #include <cctype>
 #include <fstream>
 #include <set>
+#include <string_view>
 
 namespace todobench {
 namespace {
 
-std::string new_id() { return QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString(); }
-std::string now() { return QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs).toStdString(); }
+std::string new_id() { return nuski::core::uuidV4(); }
+std::string now() { return InstantMs::now_utc().format_iso_utc_ms(); }
+
+std::string_view trim_ascii(std::string_view value) {
+    while (!value.empty() && std::isspace(static_cast<unsigned char>(value.front())) != 0) {
+        value.remove_prefix(1);
+    }
+    while (!value.empty() && std::isspace(static_cast<unsigned char>(value.back())) != 0) {
+        value.remove_suffix(1);
+    }
+    return value;
+}
 
 bool is_open_status(TaskStatus status) {
     return status != TaskStatus::Done && status != TaskStatus::Cancelled;
@@ -38,7 +47,8 @@ RecurrenceUnit parse_recurrence_unit(const std::string& unit) {
 void parse_recurrence_weekdays(const YAML::Node& node, RecurrenceRule& rule) {
     if (!node["weekdays"] || !node["weekdays"].IsSequence()) return;
     for (const auto& day : node["weekdays"]) {
-        rule.weekdays.insert(static_cast<Qt::DayOfWeek>(day.as<int>()));
+        const int weekday = day.as<int>();
+        if (weekday >= 1 && weekday <= 7) rule.weekdays.insert(weekday);
     }
 }
 
@@ -63,9 +73,9 @@ std::optional<RecurrenceRule> parse_recurrence(const std::string& value) {
     }
 }
 
-QDateTime task_due(const TaskRecord& task) {
-    const auto date = QDate::fromString(QString::fromStdString(task.due_yaml).trimmed(), Qt::ISODate);
-    return date.isValid() ? QDateTime(date, QTime(9, 0), QTimeZone("UTC")) : QDateTime{};
+ZonedDateTime task_due(const TaskRecord& task) {
+    const auto date = CivilDate::parse_iso_date(trim_ascii(task.due_yaml));
+    return date.valid() ? ZonedDateTime::from_civil(date, CivilTime{9, 0, 0, 0}, "UTC") : ZonedDateTime{};
 }
 
 void append_journal_diagnostics(WorkspaceSnapshot& snapshot) {
@@ -148,13 +158,15 @@ bool WorkspaceController::advance_recurring_task(const std::string& task_id,
         return false;
     }
     auto task = found->second;
-    const auto completion = QDateTime::fromString(QString::fromStdString(task.completed_at), Qt::ISODateWithMs);
+    const auto completion_instant = InstantMs::parse_iso_utc_or_offset(trim_ascii(task.completed_at));
+    const auto completion =
+        completion_instant.valid ? ZonedDateTime::from_instant(completion_instant, "UTC") : ZonedDateTime{};
     const auto next = next_occurrence(recurrence, task_due(task), completion);
-    if (!next.isValid()) {
+    if (!next.valid()) {
         error = "recurring task has no valid next occurrence";
         return false;
     }
-    task.due_yaml = next.date().toString(Qt::ISODate).toStdString();
+    task.due_yaml = next.date.format_iso_date();
     task.status = TaskStatus::Todo;
     task.completed_at.clear();
     if (recurrence.reset_checklist) reset_checked_checkboxes(task.body);

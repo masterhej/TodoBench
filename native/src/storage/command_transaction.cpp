@@ -1,27 +1,31 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "storage/command_transaction.h"
+#include "storage/directory_names.h"
 #include "storage/workspace_store.h"
 
-#include <QCryptographicHash>
-#include <QFile>
-#include <QJsonArray>
-#include <QJsonDocument>
-#include <QJsonObject>
-#include <QSaveFile>
-#include <QTemporaryFile>
-#include <QUuid>
+#include <nuski/core/crypto.h>
+#include <nuski/core/fs.h>
+#include <nuski/core/json.h>
 
 #include <algorithm>
+#include <array>
+#include <cerrno>
+#include <cstdlib>
 #include <fstream>
 #include <stdexcept>
-#include <cerrno>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <unistd.h>
 #ifdef __linux__
 #include <sys/syscall.h>
-#include <unistd.h>
 #include <fcntl.h>
 #elif defined(__APPLE__)
 #include <stdio.h>
-#include <unistd.h>
+#endif
 #endif
 
 namespace todobench {
@@ -32,7 +36,7 @@ std::function<void(const FileOperation&, bool)> fault_hook;
 constexpr size_t max_command_bytes = 64 * 1024 * 1024;
 
 fs::path path_key(const fs::path& path) {
-    return fs::path(QString::fromStdString(path.generic_string()).normalized(QString::NormalizationForm_C).toStdString()).lexically_normal();
+    return path_from_utf8(normalized_path_utf8(path));
 }
 fs::path relative_key(const fs::path& path, const fs::path& parent) { return path_key(path).lexically_relative(path_key(parent)); }
 bool below(const fs::path& path, const fs::path& parent) {
@@ -58,35 +62,45 @@ fs::path relative_spelling(const fs::path& path, const fs::path& prefix) {
 }
 
 std::string read_bytes(const fs::path& path) {
-    QFile input(QString::fromStdString(path.string()));
-    if (!input.open(QIODevice::ReadOnly)) throw std::runtime_error("Cannot read " + path.string());
-    const auto bytes = input.readAll();
-    if (input.error() != QFileDevice::NoError) throw std::runtime_error("Cannot read " + path.string());
-    return bytes.toStdString();
+    std::ifstream input(native_io_path(path), std::ios::binary);
+    if (!input) throw std::runtime_error("Cannot read " + path.string());
+    std::string bytes;
+    std::array<char, 64 * 1024> buffer;
+    while (input) {
+        input.read(buffer.data(), buffer.size());
+        bytes.append(buffer.data(), static_cast<size_t>(input.gcount()));
+    }
+    if (input.bad() || !input.eof()) throw std::runtime_error("Cannot read " + path.string());
+    return bytes;
 }
 
 std::string fingerprint(const fs::directory_entry& entry) {
     if (entry.is_symlink()) throw std::runtime_error("Symbolic link requires manual review: " + entry.path().string());
     if (entry.is_directory()) return "directory";
     if (!entry.is_regular_file()) throw std::runtime_error("Unsupported file: " + entry.path().string());
-    QFile input(QString::fromStdString(entry.path().string()));
-    QCryptographicHash hash(QCryptographicHash::Sha256);
-    if (!input.open(QIODevice::ReadOnly) || !hash.addData(&input))
-        throw std::runtime_error("Cannot hash " + entry.path().string());
-    return hash.result().toHex().toStdString();
+    std::ifstream input(native_io_path(entry.path()), std::ios::binary);
+    nuski::core::Sha256 hash;
+    std::array<char, 64 * 1024> buffer;
+    while (input) {
+        input.read(buffer.data(), buffer.size());
+        hash.update(std::string_view(buffer.data(), static_cast<size_t>(input.gcount())));
+    }
+    if (!input.eof() || input.bad()) throw std::runtime_error("Cannot hash " + entry.path().string());
+    return hash.finalHex();
 }
 
 FileTree disk_tree(const fs::path& path) {
-    if (!fs::exists(fs::symlink_status(path))) return {};
-    FileTree result{{".", fingerprint(fs::directory_entry(path))}};
+    const auto io = native_io_path(path);
+    if (!fs::exists(fs::symlink_status(io))) return {};
+    FileTree result{{".", fingerprint(fs::directory_entry(io))}};
     if (result.at(".") != "directory") return result;
-    for (const auto& entry : fs::recursive_directory_iterator(path))
-        result[entry.path().lexically_relative(path)] = fingerprint(entry);
+    for (const auto& entry : fs::recursive_directory_iterator(io))
+        result[entry.path().lexically_relative(io)] = fingerprint(entry);
     return result;
 }
 
 FileTree disk_node(const fs::path& path) {
-    const auto status = fs::symlink_status(path);
+    const auto status = fs::symlink_status(native_io_path(path));
     if (!fs::exists(status)) return {};
     if (fs::is_symlink(status)) return {{".", "symlink"}};
     return {{".", fs::is_directory(status) ? "directory" : "file"}};
@@ -94,7 +108,7 @@ FileTree disk_node(const fs::path& path) {
 FileTree disk_children(const fs::path& path) {
     auto result = disk_node(path);
     if (result.empty() || result.at(".") != "directory") return result;
-    for (const auto& entry : fs::directory_iterator(path)) result[entry.path().filename()] = disk_node(entry.path()).at(".");
+    for (const auto& entry : fs::directory_iterator(native_io_path(path))) result[entry.path().filename()] = disk_node(entry.path()).at(".");
     return result;
 }
 
@@ -131,9 +145,9 @@ void conflict(const fs::path& path) {
 }
 
 void atomic_write(const fs::path& path, const std::string& bytes) {
-    QSaveFile file(QString::fromStdString(path.string()));
-    if (!file.open(QIODevice::WriteOnly) || file.write(bytes.data(), static_cast<qint64>(bytes.size())) != static_cast<qint64>(bytes.size()) || !file.commit())
-        throw std::runtime_error("Cannot write " + path.string() + ": " + file.errorString().toStdString());
+    std::string error;
+    if (!nuski::core::AtomicFile::write(path, bytes, &error, false))
+        throw std::runtime_error("Cannot write " + path.string() + ": " + error);
 }
 
 void exclusive_move(const fs::path& source, const fs::path& destination) {
@@ -143,30 +157,77 @@ void exclusive_move(const fs::path& source, const fs::path& destination) {
 #elif defined(__APPLE__)
     if (::renamex_np(source.c_str(), destination.c_str(), RENAME_EXCL) != 0)
         throw fs::filesystem_error("Cannot reserve move destination", source, destination, std::error_code(errno, std::generic_category()));
+#elif defined(_WIN32)
+    if (!MoveFileExW(native_io_path(source).c_str(), native_io_path(destination).c_str(), MOVEFILE_WRITE_THROUGH))
+        throw fs::filesystem_error("Cannot reserve move destination", source, destination,
+                                   std::error_code(static_cast<int>(GetLastError()), std::system_category()));
 #else
-    // Windows rename fails when a destination exists.
+    if (fs::exists(fs::symlink_status(destination))) conflict(destination);
     fs::rename(source, destination);
 #endif
 }
 
-fs::path prepare_new_file(const fs::path& path, const std::string& bytes) {
-    QTemporaryFile temporary(QString::fromStdString((path.parent_path() / ".todobench-write-XXXXXX").string()));
-    if (!temporary.open() || temporary.write(bytes.data(), static_cast<qint64>(bytes.size())) != static_cast<qint64>(bytes.size()) || !temporary.flush())
-        throw std::runtime_error("Cannot prepare new file " + path.string());
-#if defined(__linux__) || defined(__APPLE__)
-    if (::fsync(temporary.handle()) != 0) throw std::runtime_error("Cannot sync new file " + path.string());
+using nuski::core::NativeFileHandle;
+
+NativeFileHandle open_temporary(const fs::path& parent, fs::path& staged) {
+#ifdef _WIN32
+    staged = parent / (".todobench-write-" + nuski::core::uuidV4().substr(0, 12));
+    auto handle = CreateFileW(native_io_path(staged).c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (handle == INVALID_HANDLE_VALUE)
+        throw fs::filesystem_error("Cannot create temporary file", staged,
+                                   std::error_code(static_cast<int>(GetLastError()), std::system_category()));
+#else
+    auto name = (parent / ".todobench-write-XXXXXX").string();
+    const auto handle = ::mkstemp(name.data());
+    if (handle == -1) throw std::system_error(errno, std::generic_category(), "Cannot create temporary file");
+    staged = name;
 #endif
-    const auto staged = fs::path(temporary.fileName().toStdString());
-    // QTemporaryFile::close keeps its native handle for reopening on Windows.
-    // Destroy it before renaming so Windows permits the exclusive move.
-    temporary.setAutoRemove(false);
-    return staged;
+    return handle;
+}
+
+void write_temporary(NativeFileHandle handle, std::string_view bytes) {
+    while (!bytes.empty()) {
+#ifdef _WIN32
+        DWORD written = 0;
+        const auto chunk = std::min<size_t>(bytes.size(), 1024 * 1024);
+        if (!WriteFile(handle, bytes.data(), static_cast<DWORD>(chunk), &written, nullptr))
+            throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "Cannot write temporary file");
+#else
+        const auto written = ::write(handle, bytes.data(), bytes.size());
+        if (written < 0 && errno == EINTR) continue;
+        if (written < 0) throw std::system_error(errno, std::generic_category(), "Cannot write temporary file");
+#endif
+        if (!written) throw std::runtime_error("Short write to temporary file");
+        bytes.remove_prefix(static_cast<size_t>(written));
+    }
+    std::string error;
+    if (!nuski::core::syncFileDurable(handle, &error)) throw std::runtime_error("Cannot sync temporary file: " + error);
+}
+
+bool close_temporary(NativeFileHandle handle) {
+#ifdef _WIN32
+    return CloseHandle(handle) != 0;
+#else
+    return ::close(handle) == 0;
+#endif
 }
 
 void create_file_exclusively(const fs::path& path, const std::string& bytes) {
-    const auto staged = prepare_new_file(path, bytes);
-    try { exclusive_move(staged, path); }
-    catch (...) { QFile::remove(QString::fromStdString(staged.string())); throw; }
+    fs::path staged;
+    const auto handle = open_temporary(path.parent_path(), staged);
+    bool open = true;
+    try {
+        write_temporary(handle, bytes);
+        // Close before renaming on Windows. Never retry a failed close on POSIX.
+        open = false;
+        if (!close_temporary(handle)) throw std::runtime_error("Cannot close " + staged.string());
+        exclusive_move(staged, path);
+    } catch (...) {
+        if (open) close_temporary(handle);
+        std::error_code ignored;
+        fs::remove(native_io_path(staged), ignored);
+        throw;
+    }
 }
 
 void apply(const FileOperation& op, bool rollback) {
@@ -176,42 +237,53 @@ void apply(const FileOperation& op, bool rollback) {
     if (!same_tree(disk_tree(op.path), op.before)) conflict(op.path);
     if (op.kind == FileOperation::Kind::Move) exclusive_move(op.path, op.destination);
     else if (op.after.empty()) {
-        if (!fs::remove(op.path)) throw std::runtime_error("Cannot remove " + op.path.string());
+        if (!fs::remove(native_io_path(op.path))) throw std::runtime_error("Cannot remove " + op.path.string());
     } else if (op.kind == FileOperation::Kind::Directory) {
-        if (!fs::create_directory(op.path)) conflict(op.path);
+        if (!fs::create_directory(native_io_path(op.path))) conflict(op.path);
     } else if (op.before.empty()) create_file_exclusively(op.path, op.after_bytes);
     else atomic_write(op.path, op.after_bytes);
 }
 
-QJsonObject json_tree(const FileTree& tree) {
-    QJsonObject result;
-    for (const auto& [path, hash] : tree) result[QString::fromStdString(path.generic_string())] = QString::fromStdString(hash);
+using nuski::core::JsonValue;
+
+JsonValue::Object json_tree(const FileTree& tree) {
+    JsonValue::Object result;
+    for (const auto& [path, hash] : tree) result[portable_path_utf8(path)] = hash;
     return result;
+}
+
+std::string encode_bytes(const std::string& bytes) {
+    return nuski::core::base64Encode({reinterpret_cast<const std::uint8_t*>(bytes.data()), bytes.size()});
 }
 
 fs::path write_evidence(const fs::path& root, const std::vector<FileOperation>& operations) {
     const auto directory = root / ".todobench" / "recovery";
     fs::create_directories(directory);
-    const auto id = QUuid::createUuid().toString(QUuid::WithoutBraces);
-    const auto path = directory / (id.toStdString() + ".json");
-    QJsonArray steps;
+    const auto id = nuski::core::uuidV4();
+    const auto path = directory / (id + ".json");
+    JsonValue::Array steps;
     for (const auto& op : operations) {
-        steps.append(QJsonObject{{"kind", static_cast<int>(op.kind)},
-            {"path", QString::fromStdString(op.path.lexically_relative(root).generic_string())},
-            {"destination", QString::fromStdString(op.destination.lexically_relative(root).generic_string())},
-            {"before", json_tree(op.before)}, {"after", json_tree(op.after)},
-            {"before_bytes", QString::fromLatin1(QByteArray::fromStdString(op.before_bytes).toBase64())},
-            {"after_bytes", QString::fromLatin1(QByteArray::fromStdString(op.after_bytes).toBase64())}});
+        JsonValue::Object step{
+            {"kind", static_cast<int>(op.kind)},
+            {"path", portable_path_utf8(op.path.lexically_relative(root))},
+            {"destination", portable_path_utf8(op.destination.lexically_relative(root))},
+            {"before", json_tree(op.before)}, {"after", json_tree(op.after)}};
+        step["before_bytes"] = encode_bytes(op.before_bytes);
+        step["after_bytes"] = encode_bytes(op.after_bytes);
+        steps.emplace_back(std::move(step));
     }
-    atomic_write(path, QJsonDocument(QJsonObject{{"id", id}, {"operation", "command"}, {"phase", "started"},
-        {"schema_version", 1}, {"steps", steps}}).toJson().toStdString());
+    JsonValue::Object record{{"id", id}, {"operation", "command"}, {"phase", "started"}, {"schema_version", 1}};
+    record["steps"] = std::move(steps);
+    atomic_write(path, JsonValue(std::move(record)).serialize(4) + '\n');
     return path;
 }
 
 void complete_evidence(const fs::path& path) {
-    auto record = QJsonDocument::fromJson(QByteArray::fromStdString(read_bytes(path))).object();
-    record["phase"] = "completed";
-    atomic_write(path, QJsonDocument(record).toJson().toStdString());
+    auto record = JsonValue::parse(read_bytes(path));
+    auto* object = record ? record->getIf<JsonValue::Object>() : nullptr;
+    if (!object) throw std::runtime_error("Invalid recovery evidence: " + path.string());
+    (*object)["phase"] = "completed";
+    atomic_write(path, record->serialize(4) + '\n');
 }
 } // namespace
 
@@ -229,7 +301,7 @@ void CommandTransaction::validate_path(const fs::path& path) const {
         throw std::runtime_error("Command path is outside the workspace: " + path.string());
     auto parent = path.parent_path();
     while (path_key(parent) != path_key(root_) && below(parent, root_)) {
-        if (fs::is_symlink(fs::symlink_status(parent))) throw std::runtime_error("Symbolic link in command path: " + parent.string());
+        if (fs::is_symlink(fs::symlink_status(native_io_path(parent)))) throw std::runtime_error("Symbolic link in command path: " + parent.string());
         parent = parent.parent_path();
     }
 }

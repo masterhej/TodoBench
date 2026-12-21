@@ -6,11 +6,10 @@
 #include "storage/directory_names.h"
 #include "storage/front_matter_codec.h"
 #include "storage/workspace_scanner.h"
-#include <QJsonArray>
-#include <QDateTime>
-#include <QJsonDocument>
-#include <QJsonObject>
-#include <QUuid>
+#include "domain/time_types.h"
+
+#include <nuski/core/json.h>
+#include <nuski/core/crypto.h>
 #include <fstream>
 #include <set>
 #include <stdexcept>
@@ -27,44 +26,74 @@ bool within(const fs::path& path, const fs::path& root) {
     const auto relative = fs::weakly_canonical(path).lexically_relative(fs::weakly_canonical(root));
     return !relative.empty() && relative != "." && *relative.begin() != "..";
 }
+using nuski::core::JsonValue;
+
 std::string manifest_bytes(const fs::path& workspace, const std::vector<Entry>& entries) {
-    QJsonArray items;
-    for (const auto& entry : entries) items.append(QJsonObject{
-        {"task_id", QString::fromStdString(entry.task_id)}, {"project_id", QString::fromStdString(entry.project_id)},
-        {"title", QString::fromStdString(entry.title)}, {"project_name", QString::fromStdString(entry.project_name)},
-        {"original", QString::fromStdString(entry.original.lexically_relative(workspace).generic_string())},
-        {"stored", QString::fromStdString(entry.stored.lexically_relative(workspace).generic_string())}});
-    return QJsonDocument(QJsonObject{{"schema_version", 2}, {"deleted_at", QDateTime::currentDateTimeUtc().toString(Qt::ISODate)}, {"items", items}}).toJson().toStdString();
+    JsonValue::Array items;
+    for (const auto& entry : entries) {
+        items.emplace_back(JsonValue::Object{
+            {"task_id", entry.task_id}, {"project_id", entry.project_id},
+            {"title", entry.title}, {"project_name", entry.project_name},
+            {"original", portable_path_utf8(entry.original.lexically_relative(workspace))},
+            {"stored", portable_path_utf8(entry.stored.lexically_relative(workspace))}});
+    }
+    JsonValue::Object manifest{{"schema_version", 2}, {"deleted_at", InstantMs::now_utc().format_iso_utc_sec()}};
+    manifest["items"] = std::move(items);
+    return JsonValue(std::move(manifest)).serialize(4) + '\n';
 }
+
 void validate_entry(const Entry& entry, int version) {
     if (!is_valid_uuid(entry.task_id) || entry.original.empty() || entry.stored.empty())
         throw std::runtime_error("Invalid Trash item identity or path");
     if (version == 2 && (!is_valid_uuid(entry.project_id) || entry.original.is_absolute() || entry.stored.is_absolute()))
         throw std::runtime_error("Invalid version 2 Trash project identity or relative path");
 }
-std::vector<Entry> parse_manifest(const fs::path& bundle, const std::string& bytes) {
+template<class T>
+const T* member(const JsonValue::Object& object, const char* key) {
+    const auto it = object.find(key);
+    return it == object.end() ? nullptr : it->second.getIf<T>();
+}
+
+std::string string_field(const JsonValue::Object& object, const char* key) {
+    const auto* text = member<std::string>(object, key);
+    return text ? *text : "";
+}
+
+Entry parse_item(const JsonValue& value) {
+    const auto* item = value.getIf<JsonValue::Object>();
+    if (!item) throw std::runtime_error("Invalid Trash item");
+    return {string_field(*item, "task_id"), string_field(*item, "project_id"), string_field(*item, "title"),
+            path_from_utf8(string_field(*item, "original")), path_from_utf8(string_field(*item, "stored")),
+            string_field(*item, "project_name")};
+}
+
+void resolve_paths(Entry& entry, int version, const fs::path& workspace, const fs::path& bundle,
+                   std::set<std::string>& stored_paths) {
+    if (!entry.original.is_absolute()) entry.original = workspace / entry.original;
+    entry.stored = entry.stored.is_absolute() ? bundle / "items" / entry.stored.filename() : workspace / entry.stored;
+    if (!within(entry.stored, bundle / "items") || !stored_paths.insert(portable_path_utf8(entry.stored.lexically_normal())).second)
+        throw std::runtime_error("Unsafe Trash item path in " + bundle.string());
+    if (version == 2 && !within(entry.original, workspace / "projects")) throw std::runtime_error("Unsafe original Trash path");
+}
+
+std::vector<Entry> parse_manifest(const fs::path& bundle, const std::string& bytes, std::string* deleted_at = nullptr) {
     const auto workspace = bundle.parent_path().parent_path().parent_path();
-    QJsonParseError error;
-    const auto document = QJsonDocument::fromJson(QByteArray::fromStdString(bytes), &error);
-    const auto object = document.object();
-    const int version = object.value("schema_version").toInt();
-    if (error.error != QJsonParseError::NoError || (version != 1 && version != 2) || !object.value("items").isArray())
+    const auto document = JsonValue::parse(bytes);
+    const auto* object = document ? document->getIf<JsonValue::Object>() : nullptr;
+    const auto* schema = object ? member<std::int64_t>(*object, "schema_version") : nullptr;
+    const auto* items = object ? member<JsonValue::Array>(*object, "items") : nullptr;
+    if (!items || !schema || (*schema != 1 && *schema != 2))
         throw std::runtime_error("Invalid Trash manifest: " + (bundle / "manifest.json").string());
+    const int version = static_cast<int>(*schema);
+    if (deleted_at) *deleted_at = string_field(*object, "deleted_at");
     std::vector<Entry> entries;
     std::set<std::string> ids, stored_paths;
-    for (const auto& value : object.value("items").toArray()) {
-        const auto item = value.toObject();
-        Entry entry{item.value("task_id").toString().toStdString(), item.value("project_id").toString().toStdString(),
-            item.value("title").toString().toStdString(), item.value("original").toString().toStdString(), item.value("stored").toString().toStdString(), {}};
-        entry.project_name = item.value("project_name").toString().toStdString();
+    for (const auto& value : *items) {
+        auto entry = parse_item(value);
         validate_entry(entry, version);
         if (!ids.insert(entry.task_id).second)
             throw std::runtime_error("Invalid or duplicate Trash item in " + bundle.string());
-        entry.original = entry.original.is_absolute() ? entry.original : workspace / entry.original;
-        entry.stored = entry.stored.is_absolute() ? bundle / "items" / entry.stored.filename() : workspace / entry.stored;
-        if (!within(entry.stored, bundle / "items") || !stored_paths.insert(entry.stored.lexically_normal().string()).second)
-            throw std::runtime_error("Unsafe Trash item path in " + bundle.string());
-        if (version == 2 && !within(entry.original, workspace / "projects")) throw std::runtime_error("Unsafe original Trash path");
+        resolve_paths(entry, version, workspace, bundle, stored_paths);
         entries.push_back(std::move(entry));
     }
     if (entries.empty()) throw std::runtime_error("Empty Trash manifest: " + bundle.string());
@@ -77,7 +106,7 @@ fs::path inbox_directory(const fs::path& root, const WorkspaceSnapshot& snapshot
             return fs::path(project.source_path).parent_path() / "tasks";
     }
     ProjectRecord project;
-    project.id = QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString();
+    project.id = nuski::core::uuidV4();
     project.display_name = "Inbox";
     const auto directory = allocate_directory(root / "projects", project.display_name, "project");
     project.source_path = (directory / "project.md").string();
@@ -98,7 +127,7 @@ fs::path owner_directory(const Entry& entry, const WorkspaceSnapshot& snapshot) 
 }
 bool portable_collision(const fs::path& directory, const fs::path& destination, CommandTransaction& transaction) {
     for (const auto& child : transaction.children(directory))
-        if (directory_key(child.filename().string()) == directory_key(destination.filename().string())) return true;
+        if (directory_key(portable_path_utf8(child.filename())) == directory_key(portable_path_utf8(destination.filename()))) return true;
     return false;
 }
 fs::path restore_destination(const Entry& entry, const WorkspaceSnapshot& snapshot, const fs::path& fallback, CommandTransaction& transaction) {
@@ -109,7 +138,7 @@ fs::path restore_destination(const Entry& entry, const WorkspaceSnapshot& snapsh
     if (!task || task->id != entry.task_id || snapshot.tasks.contains(entry.task_id))
         throw std::runtime_error("Trash task identity conflict: " + entry.stored.string());
     auto destination = directory / entry.original.filename();
-    const bool portable = validate_archive_entry({destination.filename().string(), ArchiveEntryType::Directory}).valid;
+    const bool portable = validate_archive_entry({portable_path_utf8(destination.filename()), ArchiveEntryType::Directory}).valid;
     if (!portable || portable_collision(directory, destination, transaction)) destination = allocate_directory(directory, task->title, "task");
     return destination;
 }
@@ -135,7 +164,7 @@ TrashStore::TrashStore(fs::path root) : root_(std::move(root) / ".todobench" / "
 TrashResult TrashStore::move_to_trash(const std::vector<TaskRecord>& tasks) {
     if (tasks.empty()) return {TrashStatus::Error, {}, "no tasks selected", 0, 0};
     const auto root = root_.parent_path().parent_path();
-    const auto id = QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString();
+    const auto id = nuski::core::uuidV4();
     const auto bundle = root_ / id;
     const auto saved = storage_command(root, [&](CommandTransaction& transaction) {
         std::vector<Entry> entries;
@@ -144,7 +173,7 @@ TrashResult TrashStore::move_to_trash(const std::vector<TaskRecord>& tasks) {
             if (!within(task.source_path, root / "projects")) throw std::runtime_error("Task is outside workspace projects");
             if (WorkspaceStore::hash_bytes(transaction.read(task.source_path)) != task.source_hash) throw std::runtime_error("Task changed before Trash");
             entries.push_back({task.id, owning_project_id(task, transaction), task.title, fs::path(task.source_path).parent_path(),
-                bundle / "items" / allocate_directory_name(task.title, "task", occupied), {}});
+                bundle / "items" / path_from_utf8(allocate_directory_name(task.title, "task", occupied)), {}});
         }
         const auto snapshot = WorkspaceScanner{}.scan(root);
         for (auto& entry : entries) {
@@ -213,11 +242,12 @@ std::vector<TrashItem> TrashStore::list(std::string& error) const {
             std::ifstream input(manifest, std::ios::binary);
             if (!input) throw std::runtime_error("Missing Trash manifest: " + manifest.string());
             const std::string bytes{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
-            const auto entries = parse_manifest(it->path(), bytes);
+            std::string deleted_at;
+            const auto entries = parse_manifest(it->path(), bytes, &deleted_at);
             validate_bundle(entries);
             TrashItem item{it->path().filename().string(), static_cast<int>(entries.size()), manifest, {}, {}, {}};
             item.title = entries.front().title;
-            item.deleted_at = QJsonDocument::fromJson(QByteArray::fromStdString(bytes)).object().value("deleted_at").toString().toStdString();
+            item.deleted_at = std::move(deleted_at);
             for (const auto& entry : entries) {
                 const auto project = entry.project_name.empty() ? entry.original.parent_path().parent_path().filename().string() : entry.project_name;
                 item.preview += entry.title + " — " + project + "\n";

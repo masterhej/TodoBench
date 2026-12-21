@@ -73,7 +73,7 @@ from Console. Review diagnostics for private paths or content before sharing.
 
 ## Feedback form
 
-Submit through https://github.com/Alex9001/TodoBench/issues/new?template=bug-report.yml
+Submit through https://github.com/masterhej/TodoBench/issues/new?template=bug-report.yml
 or return this completed form to the person coordinating the beta.
 
 - Version and source commit (build-info.txt):

@@ -1,6 +1,6 @@
 # Website and repository presentation
 
-The public product site is <https://alex9001.github.io/TodoBench/>. It is a static
+The public product site is <https://masterhej.github.io/TodoBench/>. It is a static
 GitHub Pages project site, built from `site/` using Python's standard library.
 There is no framework, npm install, account service, analytics, external font,
 or browser-side API dependency. Downloads and screenshot links work without
@@ -26,7 +26,7 @@ links to nonexistent binaries.
 For a reproducible offline build, save an inventory once:
 
 ```bash
-gh release view --repo Alex9001/TodoBench --json tagName,isDraft,isPrerelease,url,assets > build/site-release.json
+gh release view --repo masterhej/TodoBench --json tagName,isDraft,isPrerelease,url,assets > build/site-release.json
 python3 scripts/build-site.py --release-data build/site-release.json
 ```
 
@@ -35,10 +35,16 @@ with `node --check site/app.js`; lint the workflow with `actionlint`.
 
 ## Publish
 
-The site source is prepared for GitHub Pages. Automatic Actions triggers are
-currently disabled to avoid unrequested compute. Screenshot and documentation
-updates do not deploy the site. Run any publication workflow only after explicit
-approval. Local builds and validation do not require GitHub Actions.
+GitHub Pages is configured to use **GitHub Actions**. `.github/workflows/pages.yml`
+validates pull requests, and deploys changes on `main` or a manual run. Publishing
+an application release dispatches a site deployment from `main`, keeping the
+GitHub Pages environment's branch restrictions intact instead of deploying from
+the release tag. The build uses the new release's asset inventory.
+When a release is published using the repository's automatic
+`GITHUB_TOKEN`, GitHub may suppress a downstream release event; the release
+workflow explicitly dispatches Pages after publication to cover that path.
+A missing required asset fails the build and leaves the existing site in place.
+Only `build/pages` is uploaded, never the whole repository or a workspace.
 
 Update the README's versioned download table when publishing a new application
 release. The site itself resolves released assets at build time. Keep all local
@@ -47,22 +53,20 @@ URLs relative so the `/TodoBench/` project prefix works correctly.
 ## Screenshots and branding
 
 The site and README share original screenshots in `site/assets/screenshots/`.
-`team.png`, `home.png`, and `everyday.png` were refreshed from the native
-application at commit `63328cabf1e98e3ed9cfbdb37ec67f14d781052a` on 2026-10-06.
-They show the built-in fictional sample workspaces with the current List view.
-The four appearance images show that same Team handbook sample in Light, Dark,
-Brown, and Paper. All are native Qt widget captures at 1280 × 820 logical pixels
-with 2× display scaling, saved at 2560 × 1640 pixels without upscaling.
-They contain no personal workspace data. The branded GitHub preview graphic
-in `docs/images/todobench-preview.png` is separate from the native app screenshots
-and is preserved in its original form. Native fonts can vary by platform.
+`team.png`, `home.png`, and `everyday.png` are captured from the built-in sample
+workspaces at 1280 × 820 using the native Nuski test harness. They use fictional
+sample data and the Light theme in List view. The four theme images (`light.png`,
+`dark.png`, `brown.png`, `paper.png`) show that same Team handbook sample so the
+palette differences are directly comparable. They are real desktop app renders,
+not HTML recreations. Native fonts can vary by platform.
 
-Regenerate sample captures from a current native build:
+Regenerate sample and theme captures from a current native build:
 
 ```bash
-QT_QPA_PLATFORM=offscreen QT_SCALE_FACTOR=2 \
-TODOBENCH_SAMPLE_SCREENSHOTS="$PWD/build/site-screenshots" \
-build/dev/test_main_window sampleWorkflowRenders
+TODOBENCH_SCREENSHOT_DIR="$PWD/build/site-screenshots" \
+build/dev/test_main_window team_workspace_visual_audit_and_screenshots
+TODOBENCH_SCREENSHOT_DIR="$PWD/build/site-screenshots" \
+build/dev/test_main_window sample_workflow_screenshots
 ```
 
 Copy only the chosen screenshots into the site assets. Inspect new screenshots

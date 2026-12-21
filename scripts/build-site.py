@@ -10,8 +10,8 @@ import subprocess
 from urllib.parse import unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
-REPO = 'Alex9001/TodoBench'
-SITE_URL = 'https://alex9001.github.io/TodoBench/'
+REPO = 'masterhej/TodoBench'
+SITE_URL = 'https://masterhej.github.io/TodoBench/'
 
 
 class Page(HTMLParser):

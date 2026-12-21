@@ -4,13 +4,24 @@
 #include <algorithm>
 #include <set>
 #include <sstream>
-#include <QString>
+#include <nuski/core/unicode_norm.h>
 
 namespace todobench {
 namespace {
 
 bool is_absolute(const std::string& path) {
     return path.starts_with('/') || path.starts_with('\\') || (path.size() > 1 && path[1] == ':');
+}
+
+bool valid_component(const std::string& part) {
+    if (part.back() == '.' || part.back() == ' ') return false;
+    for (const unsigned char ch : part) {
+        if (ch < 32 || ch == 127 || std::string_view(":<>\"|?*").find(ch) != std::string_view::npos) return false;
+    }
+    static const std::set<std::string> reserved{
+        "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9",
+        "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9"};
+    return !reserved.contains(nuski::core::caseFold(part.substr(0, part.find('.'))));
 }
 
 std::string normalize(const std::string& path) {
@@ -21,14 +32,7 @@ std::string normalize(const std::string& path) {
     std::string part;
     while (std::getline(stream, part, '/')) {
         if (part.empty() || part == ".") continue;
-        if (part == "..") return {};
-        if (part.back() == '.' || part.back() == ' ') return {};
-        for (const unsigned char ch : part) {
-            if (ch < 32 || ch == 127 || std::string(":<>\"|?*").find(ch) != std::string::npos) return {};
-        }
-        const auto stem = QString::fromStdString(part.substr(0, part.find('.'))).toUpper();
-        const std::set<QString> reserved{"CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"};
-        if (reserved.contains(stem)) return {};
+        if (!valid_component(part)) return {};
         parts.push_back(part);
     }
     std::string result;
@@ -47,8 +51,7 @@ bool unsafe_type(ArchiveEntryType type) {
 }  // namespace
 
 ArchiveValidationResult validate_archive_entry(const ArchiveEntryInfo& entry) {
-    const auto unicode = QString::fromUtf8(entry.path.data(), static_cast<qsizetype>(entry.path.size()));
-    if (unicode.toUtf8().toStdString() != entry.path) return {false, {}, "archive path is not UTF-8"};
+    if (!nuski::core::isValidUtf8(entry.path)) return {false, {}, "archive path is not UTF-8"};
     if (entry.path.empty()) return {false, {}, "archive entry has an empty path"};
     if (is_absolute(entry.path)) return {false, {}, "archive entry path is absolute: " + entry.path};
     if (unsafe_type(entry.type)) return {false, {}, "archive entry type is not permitted: " + entry.path};
@@ -70,7 +73,7 @@ bool ArchivePathRegistry::add(const ArchiveEntryInfo& entry, std::string& error)
     while (std::getline(parts, part, '/')) {
         if (!prefix.empty()) prefix += '/';
         prefix += part;
-        const auto key = QString::fromStdString(prefix).normalized(QString::NormalizationForm_C).toCaseFolded().toStdString();
+        const auto key = nuski::core::caseFold(nuski::core::normalizeNfc(prefix));
         const auto directory = prefix != normalized.normalized_path || entry.type == ArchiveEntryType::Directory;
         const auto existing = components_.find(key);
         if (existing != components_.end() && existing->second != std::pair{prefix, directory}) {

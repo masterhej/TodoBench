@@ -3,96 +3,91 @@
 
 #include "todobench_mdbase_bridge.h"
 
-#include <QByteArray>
-#include <QJsonDocument>
-#include <QJsonParseError>
-#include <QJsonValue>
+#include <utility>
 
 namespace todobench::mdbase {
 namespace {
+using nuski::core::JsonValue;
+using Object = JsonValue::Object;
+using Array = JsonValue::Array;
 
-QString cptr_to_qstring(const char* ptr, size_t len) {
-    if (ptr == nullptr || len == 0) return {};
-    return QString::fromUtf8(QByteArray(ptr, static_cast<qsizetype>(len)));
+struct OutputBuffer {
+    OutputBuffer() = default;
+    OutputBuffer(const OutputBuffer&) = delete;
+    OutputBuffer& operator=(const OutputBuffer&) = delete;
+
+    char* data{};
+    size_t size{};
+    ~OutputBuffer() { todobench_mdbase_free(data, size); }
+};
+
+Diagnostic parse_diagnostic(const Object& object) {
+    Diagnostic d;
+    d.severity = json::get<std::string>(object, "severity");
+    d.code = json::get<std::string>(object, "code");
+    d.message = json::get<std::string>(object, "message");
+    d.path = json::get<std::string>(object, "path");
+    d.field = json::get<std::string>(object, "field");
+    d.type_name = json::get<std::string>(object, "type");
+    d.schema_location = json::get<std::string>(object, "schema_location");
+    const auto details = object.find("details");
+    if (details != object.end()) {
+        const auto& value = details->second;
+        if (const auto* fields = value.getIf<Object>()) d.details = *fields;
+        else if (value.getIf<Array>()) d.details.emplace("$array", value);
+        // Preserve the bridge client's string fallback for scalar details.
+        else d.details.emplace("$value", json::as<std::string>(value));
+    }
+    return d;
 }
 
-Response parse_response(int code, const char* ptr, size_t len) {
+Response parse_response(int code, const OutputBuffer& buffer) {
     Response response;
     response.return_code = code;
-    response.raw_json = cptr_to_qstring(ptr, len);
-    if (response.raw_json.isEmpty()) {
+    if (!buffer.data || !buffer.size) {
         response.valid = code == 0;
         return response;
     }
-    QJsonParseError error;
-    const auto doc = QJsonDocument::fromJson(response.raw_json.toUtf8(), &error);
-    if (error.error != QJsonParseError::NoError || !doc.isObject()) {
-        response.valid = false;
-        return response;
+    response.raw_json.assign(buffer.data, buffer.size);
+    auto doc = JsonValue::parse(response.raw_json, {.maxDepth = JsonValue::maxDepth}, nullptr);
+    if (!doc) return response;
+    auto* object = doc->getIf<Object>();
+    if (!object) return response;
+    response.valid = json::get<bool>(*object, "valid");
+    for (const auto& entry : json::get<Array>(*object, "diagnostics")) {
+        if (const auto* fields = entry.getIf<Object>())
+            response.diagnostics.push_back(parse_diagnostic(*fields));
     }
-    const auto obj = doc.object();
-    response.valid = obj.value(QStringLiteral("valid")).toBool(false);
-    response.result = obj.value(QStringLiteral("result")).toObject();
-    const auto diags = obj.value(QStringLiteral("diagnostics")).toArray();
-    for (const auto& entry : diags) {
-        if (!entry.isObject()) continue;
-        const auto o = entry.toObject();
-        Diagnostic d;
-        d.severity = o.value(QStringLiteral("severity")).toString();
-        d.code = o.value(QStringLiteral("code")).toString();
-        d.message = o.value(QStringLiteral("message")).toString();
-        d.path = o.value(QStringLiteral("path")).toString();
-        d.field = o.value(QStringLiteral("field")).toString();
-        d.type_name = o.value(QStringLiteral("type")).toString();
-        d.schema_location = o.value(QStringLiteral("schema_location")).toString();
-        if (o.contains(QStringLiteral("details"))) {
-            const auto v = o.value(QStringLiteral("details"));
-            if (v.isObject()) d.details = v.toObject();
-            else if (v.isArray()) d.details.insert(QStringLiteral("$array"), v);
-            else d.details.insert(QStringLiteral("$value"), v.toString());
-        }
-        response.diagnostics.push_back(d);
+    const auto result = object->find("result");
+    if (result != object->end()) {
+        if (auto* fields = result->second.getIf<Object>()) response.result = std::move(*fields);
     }
-    QJsonObject flatDiags = obj.value(QStringLiteral("result")).toObject().value(QStringLiteral("diagnostics")).toObject();
-    Q_UNUSED(flatDiags);
     return response;
 }
 
-QByteArray object_to_bytes(const QJsonObject& object) {
-    if (object.isEmpty()) return {};
-    QJsonDocument doc(object);
-    return doc.toJson(QJsonDocument::Compact);
+Response run_op(MdbaseCollection* handle, int (*op)(MdbaseCollection*, char**, size_t*)) {
+    if (!handle) return {};
+    OutputBuffer out;
+    const int rc = op(handle, &out.data, &out.size);
+    return parse_response(rc, out);
 }
 
-Response run_op(const MdbaseCollection* handle,
-                int (*op)(MdbaseCollection*, char**, size_t*)) {
-    char* out_ptr = nullptr;
-    size_t out_len = 0;
-    int rc = op(const_cast<MdbaseCollection*>(handle), &out_ptr, &out_len);
-    Response r = parse_response(rc, out_ptr, out_len);
-    todobench_mdbase_free(out_ptr, out_len);
-    return r;
-}
-
-Response run_op_input(const MdbaseCollection* handle,
+Response run_op_input(MdbaseCollection* handle,
                       int (*op)(MdbaseCollection*, const char*, size_t, char**, size_t*),
-                      const QJsonObject& input) {
-    const QByteArray bytes = object_to_bytes(input);
-    char* out_ptr = nullptr;
-    size_t out_len = 0;
-    int rc = op(const_cast<MdbaseCollection*>(handle),
-                bytes.isEmpty() ? nullptr : bytes.constData(),
-                static_cast<size_t>(bytes.size()), &out_ptr, &out_len);
-    Response r = parse_response(rc, out_ptr, out_len);
-    todobench_mdbase_free(out_ptr, out_len);
-    return r;
+                      const Object& input) {
+    if (!handle) return {};
+    const auto bytes = input.empty() ? std::string{} : JsonValue(input).serialize();
+    OutputBuffer out;
+    const int rc = op(handle, bytes.empty() ? nullptr : bytes.data(), bytes.size(),
+                      &out.data, &out.size);
+    return parse_response(rc, out);
 }
 
 }  // namespace
 
-QString bridge_version() {
+std::string bridge_version() {
     const char* v = todobench_mdbase_version();
-    return v != nullptr ? QString::fromUtf8(v) : QStringLiteral("unknown");
+    return v ? v : "unknown";
 }
 
 CollectionHandle::~CollectionHandle() {
@@ -115,70 +110,53 @@ CollectionHandle& CollectionHandle::operator=(CollectionHandle&& other) noexcept
 }
 
 Response CollectionHandle::inspect() const {
-    if (handle_ == nullptr) {
-        Response r; r.valid = false; return r;
-    }
     return run_op(handle_, todobench_mdbase_inspect);
 }
 
-Response CollectionHandle::validate(const QJsonObject& input) const {
-    if (handle_ == nullptr) { Response r; r.valid = false; return r; }
+Response CollectionHandle::validate(const Object& input) const {
     return run_op_input(handle_, todobench_mdbase_validate, input);
 }
 
-Response CollectionHandle::read(const QJsonObject& input) const {
-    if (handle_ == nullptr) { Response r; r.valid = false; return r; }
+Response CollectionHandle::read(const Object& input) const {
     return run_op_input(handle_, todobench_mdbase_read, input);
 }
 
-Response CollectionHandle::query(const QJsonObject& input) const {
-    if (handle_ == nullptr) { Response r; r.valid = false; return r; }
+Response CollectionHandle::query(const Object& input) const {
     return run_op_input(handle_, todobench_mdbase_query, input);
 }
 
-Response CollectionHandle::get_types(const QJsonObject& input) const {
-    if (handle_ == nullptr) { Response r; r.valid = false; return r; }
+Response CollectionHandle::get_types(const Object& input) const {
     return run_op_input(handle_, todobench_mdbase_get_types, input);
 }
 
 Response CollectionHandle::list_types() const {
-    if (handle_ == nullptr) { Response r; r.valid = false; return r; }
     return run_op(handle_, todobench_mdbase_list_types);
 }
 
-Response CollectionHandle::resolve_link(const QJsonObject& input) const {
-    if (handle_ == nullptr) { Response r; r.valid = false; return r; }
+Response CollectionHandle::resolve_link(const Object& input) const {
     return run_op_input(handle_, todobench_mdbase_resolve_link, input);
 }
 
 Response open_collection(const std::filesystem::path& root, CollectionHandle& out,
-                         QString* error) {
+                         std::string* error) {
     if (out.handle_ != nullptr) {
         todobench_mdbase_collection_close(out.handle_);
         out.handle_ = nullptr;
     }
     const auto utf8_path = root.u8string();
-    const QByteArray root_bytes(reinterpret_cast<const char*>(utf8_path.data()),
-                                static_cast<qsizetype>(utf8_path.size()));
-    MdbaseCollection* handle = nullptr;
-    char* json_ptr = nullptr;
-    size_t json_len = 0;
-    int rc = todobench_mdbase_collection_open(root_bytes.constData(),
-                                              static_cast<size_t>(root_bytes.size()),
-                                              &handle, &json_ptr, &json_len);
-    Response r = parse_response(rc, json_ptr, json_len);
-    todobench_mdbase_free(json_ptr, json_len);
-    if (rc == 0 && handle != nullptr) {
-        out.handle_ = handle;
-        out.root_ = root;
-    } else {
-        if (handle != nullptr) todobench_mdbase_collection_close(handle);
-        out.handle_ = nullptr;
-        if (error != nullptr) {
-            if (!r.diagnostics.isEmpty()) *error = r.diagnostics.first().message;
-            else if (!r.raw_json.isEmpty()) *error = r.raw_json;
-            else *error = QStringLiteral("failed to open collection");
-        }
+    CollectionHandle opened;
+    OutputBuffer buffer;
+    const int rc = todobench_mdbase_collection_open(
+        reinterpret_cast<const char*>(utf8_path.data()), utf8_path.size(),
+        &opened.handle_, &buffer.data, &buffer.size);
+    Response r = parse_response(rc, buffer);
+    if (rc == 0 && opened.is_open()) {
+        opened.root_ = root;
+        out = std::move(opened);
+    } else if (error) {
+        if (!r.diagnostics.empty()) *error = r.diagnostics.front().message;
+        else if (!r.raw_json.empty()) *error = r.raw_json;
+        else *error = "failed to open collection";
     }
     return r;
 }

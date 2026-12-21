@@ -7,12 +7,9 @@
 #include "storage/workspace_scanner.h"
 #include "domain/model.h"
 
-#include <QTimeZone>
-#include <QJsonDocument>
-#include <QJsonArray>
-#include <QCryptographicHash>
-#include <QFile>
+#include "domain/timezone.h"
 
+#include <nuski/core/fs.h>
 #include <fstream>
 #include <sstream>
 #include <yaml-cpp/yaml.h>
@@ -23,17 +20,10 @@
 namespace todobench::mdbase_transfer {
 namespace {
 
-// ---------- file helpers ----------
-
-QString qpath(const std::filesystem::path& path) {
-#ifdef _WIN32
-    return QString::fromStdWString(path.wstring());
-#else
-    const auto value = path.u8string();
-    return QString::fromUtf8(reinterpret_cast<const char*>(value.data()),
-                             static_cast<qsizetype>(value.size()));
-#endif
-}
+using nuski::core::JsonValue;
+using Object = JsonValue::Object;
+using Array = JsonValue::Array;
+namespace json = mdbase::json;
 
 std::string read_bytes(const std::filesystem::path& p, bool* ok) {
     std::ifstream in(p, std::ios::binary);
@@ -47,16 +37,8 @@ bool write_bytes(const std::filesystem::path& p, const std::string& content, std
     std::error_code ec;
     std::filesystem::create_directories(p.parent_path(), ec);
     if (ec) { if (err) *err = ec.message(); return false; }
-    QFile f(qpath(p));
-    // QSaveFile-style atomic write: write to temp then rename would be better, but staged sibling is already isolated.
-    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) { if (err) *err = f.errorString().toStdString(); return false; }
-    qint64 n = f.write(QByteArray::fromStdString(content));
-    if (n != static_cast<qint64>(content.size()) || !f.flush()) { if (err) *err = f.errorString().toStdString(); return false; }
-    f.close();
-    return true;
+    return nuski::core::AtomicFile::write(p, content, err);
 }
-
-std::string portable(const std::filesystem::path& p) { return p.generic_string(); }
 
 std::string load_text_file(const std::filesystem::path& p, bool* ok) {
     return read_bytes(p, ok);
@@ -68,7 +50,7 @@ std::filesystem::path norm_root(const std::filesystem::path& r) {
 }
 
 std::string rel_generic(const std::filesystem::path& root, const std::filesystem::path& child) {
-    return std::filesystem::relative(child, root).generic_string();
+    return detail::path_utf8(std::filesystem::relative(child, root));
 }
 
 bool copy_file_bytes(const std::filesystem::path& src, const std::filesystem::path& dst, std::string* err) {
@@ -78,22 +60,18 @@ bool copy_file_bytes(const std::filesystem::path& src, const std::filesystem::pa
     std::ifstream in(src, std::ios::binary);
     std::ofstream out(dst, std::ios::binary);
     if (!in || !out) { if (err) *err = "copy open failed"; return false; }
-    char buf[1<<20];
-    while (in) { in.read(buf, sizeof(buf)); auto n = in.gcount(); if (n>0) out.write(buf, n); }
-    if (in.bad() || !out.good()) { if (err) *err = "copy read/write failed"; return false; }
-    out.flush();
-    if (!out.good()) { if (err) *err = "copy flush failed"; return false; }
+    std::vector<char> buffer(1 << 20);
+    while (in) {
+        in.read(buffer.data(), buffer.size());
+        if (in.gcount() > 0) out.write(buffer.data(), in.gcount());
+        if (!out) break;
+    }
+    out.close();
+    if (!in.eof() || in.bad() || !out) {
+        if (err) *err = "copy read/write failed";
+        return false;
+    }
     return true;
-}
-
-// ---------- validation helpers ----------
-
-bool is_valid_iana_timezone(const std::string& tz) {
-    if (tz.empty() || tz == "UTC") return true; // allow UTC explicitly even if QTimeZone list varies
-    // Use QTimeZone available IDs.
-    QByteArray id = QByteArray::fromStdString(tz);
-    QTimeZone zone(id);
-    return zone.isValid();
 }
 
 // Map task/project path sets: ensure discovered counts match scanner sets including opaque attachments.
@@ -226,28 +204,24 @@ std::string export_report_json(const std::string& tz,
                                 const std::vector<std::string>& task_paths,
                                 const std::vector<std::string>& project_paths,
                                 size_t asset_count, size_t preserved_support_files) {
-    QJsonObject o;
+    Object o;
     o["spec_version"] = "0.3.0";
     o["profile"] = "todobench-export";
     o["profile_version"] = 1;
-    o["timezone"] = QString::fromStdString(tz);
-    o["task_count"] = static_cast<qint64>(task_count);
-    o["project_count"] = static_cast<qint64>(project_count);
-    o["asset_count"] = static_cast<qint64>(asset_count);
-    o["preserved_support_files"] = static_cast<qint64>(preserved_support_files);
-    QJsonArray tps, pps;
-    for (auto& p: task_paths) tps.push_back(QString::fromStdString(p));
-    for (auto& p: project_paths) pps.push_back(QString::fromStdString(p));
-    o["task_paths"] = tps;
-    o["project_paths"] = pps;
+    o["timezone"] = tz;
+    o["task_count"] = static_cast<std::int64_t>(task_count);
+    o["project_count"] = static_cast<std::int64_t>(project_count);
+    o["asset_count"] = static_cast<std::int64_t>(asset_count);
+    o["preserved_support_files"] = static_cast<std::int64_t>(preserved_support_files);
+    o["task_paths"] = Array(task_paths.begin(), task_paths.end());
+    o["project_paths"] = Array(project_paths.begin(), project_paths.end());
     o["validation"] = "passed";
-    o["validated_record_count"] = static_cast<qint64>(task_count + project_count);
-    o["validation_checks"] = QJsonArray{
+    o["validated_record_count"] = static_cast<std::int64_t>(task_count + project_count);
+    o["validation_checks"] = Array{
         "inspect", "validate", "read", "query", "relationship_resolution", "exact_path_set"};
-    o["excluded_from_collection"] = QJsonArray{
+    o["excluded_from_collection"] = Array{
         ".todobench/**", ".git/**", ".mdbase/**"};
-    QJsonDocument doc(o);
-    return doc.toJson(QJsonDocument::Indented).toStdString();
+    return JsonValue(std::move(o)).serialize(4) + "\n";
 }
 
 // ---------- YAML helpers for export record augmentation ----------
@@ -312,7 +286,7 @@ bool prepare_id_maps(ExportContext& ctx, const WorkspaceSnapshot& snap) {
     // Projects: deterministic rel paths from scanner-derived project locations.
     // We must mirror the preserved layout: copy files bytes exactly, so rel = relative(workspace_root, project.source_path)
     for (auto& [id, proj] : snap.projects) {
-        auto p = std::filesystem::path(proj.source_path);
+        auto p = detail::from_utf8(proj.source_path);
         std::string rel = rel_generic(ctx.workspace_root, p);
         ctx.project_id_to_rel[id] = rel;
         ctx.project_id_to_parent[id] = proj.parent_id;
@@ -320,7 +294,7 @@ bool prepare_id_maps(ExportContext& ctx, const WorkspaceSnapshot& snap) {
     }
     std::sort(ctx.project_rels.begin(), ctx.project_rels.end());
     for (auto& [id, task] : snap.tasks) {
-        auto p = std::filesystem::path(task.source_path);
+        auto p = detail::from_utf8(task.source_path);
         std::string rel = rel_generic(ctx.workspace_root, p);
         ctx.task_id_to_rel[id] = rel;
         ctx.task_parent_id[id] = task.parent_id;
@@ -340,10 +314,10 @@ bool inject_links_into_task_record(const std::filesystem::path& src_task_file,
                                     ExportContext& ctx,
                                     const TaskRecord& task) {
     bool ok=false; auto content = load_text_file(src_task_file, &ok);
-    if (!ok) { ctx.diags.push_back({TransferSeverity::Error, "read_error", "unable to read task for export linkage", portable(src_task_file)}); return false; }
+    if (!ok) { ctx.diags.push_back({TransferSeverity::Error, "read_error", "unable to read task for export linkage", detail::path_utf8(src_task_file)}); return false; }
     auto doc = split_mdbase_like(content);
     if (!doc.has_frontmatter) {
-        ctx.diags.push_back({TransferSeverity::Error, "invalid_frontmatter", "task missing front matter for export", portable(src_task_file)});
+        ctx.diags.push_back({TransferSeverity::Error, "invalid_frontmatter", "task missing front matter for export", detail::path_utf8(src_task_file)});
         return false;
     }
     // Collision check: existing export-owned field or type path collision is blocking.
@@ -389,7 +363,7 @@ bool inject_links_into_task_record(const std::filesystem::path& src_task_file,
     // Remove any accidental source_path/source_hash injected.
     std::string out = dump_yaml_doc(doc.meta, doc.body);
     std::string err;
-    if (!write_bytes(dst_task_file, out, &err)) { ctx.diags.push_back({TransferSeverity::Error, "write_error", err, portable(dst_task_file)}); return false; }
+    if (!write_bytes(dst_task_file, out, &err)) { ctx.diags.push_back({TransferSeverity::Error, "write_error", err, detail::path_utf8(dst_task_file)}); return false; }
     return true;
 }
 
@@ -398,9 +372,9 @@ bool inject_links_into_project_record(const std::filesystem::path& src_proj_file
                                        ExportContext& ctx,
                                        const ProjectRecord& proj) {
     bool ok=false; auto content = load_text_file(src_proj_file, &ok);
-    if (!ok) { ctx.diags.push_back({TransferSeverity::Error, "read_error", "unable to read project for export", portable(src_proj_file)}); return false; }
+    if (!ok) { ctx.diags.push_back({TransferSeverity::Error, "read_error", "unable to read project for export", detail::path_utf8(src_proj_file)}); return false; }
     auto doc = split_mdbase_like(content);
-    if (!doc.has_frontmatter) { ctx.diags.push_back({TransferSeverity::Error, "invalid_frontmatter", "project missing front matter", portable(src_proj_file)}); return false; }
+    if (!doc.has_frontmatter) { ctx.diags.push_back({TransferSeverity::Error, "invalid_frontmatter", "project missing front matter", detail::path_utf8(src_proj_file)}); return false; }
     if (doc.meta["todobench_parent_link"] && !doc.meta["todobench_parent_link"].IsNull()) {
         ctx.diags.push_back({TransferSeverity::Error, "field_collision", "existing todobench_parent_link collides", rel_generic(ctx.workspace_root, src_proj_file), "todobench_parent_link", proj.id});
         return false;
@@ -415,7 +389,7 @@ bool inject_links_into_project_record(const std::filesystem::path& src_proj_file
     doc.meta.remove("source_path"); doc.meta.remove("source_hash");
     std::string out = dump_yaml_doc(doc.meta, doc.body);
     std::string err;
-    if (!write_bytes(dst_proj_file, out, &err)) { ctx.diags.push_back({TransferSeverity::Error, "write_error", err, portable(dst_proj_file)}); return false; }
+    if (!write_bytes(dst_proj_file, out, &err)) { ctx.diags.push_back({TransferSeverity::Error, "write_error", err, detail::path_utf8(dst_proj_file)}); return false; }
     return true;
 }
 
@@ -487,13 +461,13 @@ private:
         std::error_code error;
         if (std::filesystem::exists(destination_, error)) {
             return fail(TransferOutcome::IoFailed, "destination_exists", "destination_exists",
-                        "destination already exists; will not overwrite", portable(destination_));
+                        "destination already exists; will not overwrite", detail::path_utf8(destination_));
         }
         if (is_cancelled()) return cancel("cancelled before export");
         workspace_root_ = norm_root(request_.workspace_root);
         if (!std::filesystem::is_directory(workspace_root_, error)) {
             return fail(TransferOutcome::IoFailed, "source_not_found", "source_not_found",
-                        "workspace root not found or not a directory", portable(workspace_root_));
+                        "workspace root not found or not a directory", detail::path_utf8(workspace_root_));
         }
         return validate_non_overlapping(error);
     }
@@ -503,8 +477,8 @@ private:
         if (error) return true;
         const auto workspace = std::filesystem::weakly_canonical(workspace_root_, error);
         if (error) return true;
-        const std::string destination_text = portable(destination);
-        const std::string workspace_text = portable(workspace);
+        const std::string destination_text = detail::path_utf8(destination);
+        const std::string workspace_text = detail::path_utf8(workspace);
         const bool overlaps = destination_text == workspace_text ||
             destination_text.starts_with(workspace_text + "/") ||
             workspace_text.starts_with(destination_text + "/");
@@ -582,8 +556,8 @@ private:
     bool copy_one_file(const FileFingerprint& file) {
         if (!report_progress("copy")) return cancel("cancelled during copy");
         std::string error;
-        if (!copy_file_bytes(snapshot_.frozen_copy_root / file.relative_path,
-                             staged_ / file.relative_path, &error)) {
+        if (!copy_file_bytes(snapshot_.frozen_copy_root / detail::from_utf8(file.relative_path),
+                             staged_ / detail::from_utf8(file.relative_path), &error)) {
             return fail(TransferOutcome::IoFailed, error, "copy_error", error,
                         file.relative_path);
         }
@@ -636,9 +610,9 @@ private:
     bool augment_task(const TaskRecord& task) {
         if (!report_progress("convert")) return cancel("cancelled while converting tasks");
         const std::string relative = rel_generic(
-            snapshot_.frozen_copy_root, std::filesystem::path(task.source_path));
-        if (inject_links_into_task_record(snapshot_.frozen_copy_root / relative,
-                                          staged_ / relative, context_, task)) return true;
+            snapshot_.frozen_copy_root, detail::from_utf8(task.source_path));
+        if (inject_links_into_task_record(snapshot_.frozen_copy_root / detail::from_utf8(relative),
+                                          staged_ / detail::from_utf8(relative), context_, task)) return true;
         result_.outcome = TransferOutcome::ValidationFailed;
         result_.error = "field_collision_or_link_error";
         result_.diagnostics.insert(result_.diagnostics.end(), context_.diags.begin(),
@@ -649,9 +623,9 @@ private:
     bool augment_project(const ProjectRecord& project) {
         if (is_cancelled()) return cancel("cancelled while converting projects");
         const std::string relative = rel_generic(
-            snapshot_.frozen_copy_root, std::filesystem::path(project.source_path));
-        if (inject_links_into_project_record(snapshot_.frozen_copy_root / relative,
-                                             staged_ / relative, context_, project)) return true;
+            snapshot_.frozen_copy_root, detail::from_utf8(project.source_path));
+        if (inject_links_into_project_record(snapshot_.frozen_copy_root / detail::from_utf8(relative),
+                                             staged_ / detail::from_utf8(relative), context_, project)) return true;
         result_.outcome = TransferOutcome::ValidationFailed;
         result_.error = "field_collision_or_link_error";
         result_.diagnostics.insert(result_.diagnostics.end(), context_.diags.begin(),
@@ -669,17 +643,17 @@ private:
         return true;
     }
 
-    void append_bridge_diagnostics(const QList<mdbase::Diagnostic>& diagnostics) {
+    void append_bridge_diagnostics(const std::vector<mdbase::Diagnostic>& diagnostics) {
         for (const auto& diagnostic : diagnostics) {
             result_.diagnostics.push_back({TransferSeverity::Error,
-                diagnostic.code.toStdString(), diagnostic.message.toStdString(),
-                diagnostic.path.toStdString(), diagnostic.field.toStdString()});
+                diagnostic.code, diagnostic.message,
+                diagnostic.path, diagnostic.field});
         }
     }
 
     bool validate_task(mdbase::CollectionHandle& handle, const std::string& relative) {
-        QJsonObject input;
-        input["path"] = QString::fromStdString(relative);
+        Object input;
+        input["path"] = relative;
         const auto validation = handle.validate(input);
         if (!validation.valid) {
             append_bridge_diagnostics(validation.diagnostics);
@@ -693,20 +667,20 @@ private:
             return fail(TransferOutcome::ValidationFailed, "record_read_failed",
                         "record_read_failed", "task record could not be read", relative);
         }
-        const QString project_link = read.result.value("frontmatter").toObject()
-                                         .value("todobench_project_link").toString();
-        if (project_link.isEmpty() || !project_link.startsWith('/')) {
+        const auto& frontmatter = json::get<Object>(read.result, "frontmatter");
+        const auto& project_link = json::get<std::string>(frontmatter, "todobench_project_link");
+        if (!project_link.starts_with('/')) {
             return fail(TransferOutcome::ValidationFailed, "missing_project_link",
                         "missing_project_link", "task missing todobench_project_link", relative);
         }
-        QJsonObject link_input;
-        link_input["path"] = QString::fromStdString(relative);
+        Object link_input;
+        link_input["path"] = relative;
         link_input["link"] = project_link;
         const auto resolved = handle.resolve_link(link_input);
-        if (resolved.valid && !resolved.result.value("resolved").isNull()) return true;
+        if (resolved.valid && json::member(resolved.result, "resolved").type() != JsonValue::Type::Null) return true;
         return fail(TransferOutcome::ValidationFailed, "link_resolution_failed",
                     "link_resolution_failed",
-                    "todobench_project_link does not resolve: " + project_link.toStdString(),
+                    "todobench_project_link does not resolve: " + project_link,
                     relative);
     }
 
@@ -718,8 +692,8 @@ private:
     }
 
     bool validate_project(mdbase::CollectionHandle& handle, const std::string& relative) {
-        QJsonObject input;
-        input["path"] = QString::fromStdString(relative);
+        Object input;
+        input["path"] = relative;
         const auto validation = handle.validate(input);
         if (validation.valid) return true;
         append_bridge_diagnostics(validation.diagnostics);
@@ -735,24 +709,24 @@ private:
         return true;
     }
 
-    static std::string query_result_path(const QJsonValue& value) {
-        const QJsonObject object = value.toObject();
-        std::string path = object.value("path").toString().toStdString();
+    static std::string query_result_path(const JsonValue& value) {
+        const auto& object = json::as<Object>(value);
+        std::string path = json::get<std::string>(object, "path");
         if (path.empty()) {
-            path = object.value("file").toObject().value("path").toString().toStdString();
+            path = json::get<std::string>(json::get<Object>(object, "file"), "path");
         }
         return path;
     }
 
     bool validate_exact_record_set(mdbase::CollectionHandle& handle) {
-        const auto query = handle.query(QJsonObject{});
+        const auto query = handle.query(Object{});
         if (!query.valid) {
             append_bridge_diagnostics(query.diagnostics);
             return fail(TransferOutcome::ValidationFailed, "record_query_failed",
                         "record_query_failed", "could not enumerate exported records");
         }
         std::set<std::string> discovered;
-        for (const auto& value : query.result.value("results").toArray()) {
+        for (const auto& value : json::get<Array>(query.result, "results")) {
             const std::string path = query_result_path(value);
             if (!path.empty()) discovered.insert(path);
         }
@@ -767,12 +741,12 @@ private:
     bool validate_collection() {
         if (!report_progress("validate")) return cancel("cancelled before validation");
         mdbase::CollectionHandle handle;
-        QString open_error;
+        std::string open_error;
         const auto opened = mdbase::open_collection(staged_, handle, &open_error);
         if (!opened.valid) {
             append_bridge_diagnostics(opened.diagnostics);
-            return fail(TransferOutcome::ValidationFailed, open_error.toStdString(),
-                        "collection_open_failed", open_error.toStdString());
+            return fail(TransferOutcome::ValidationFailed, open_error,
+                        "collection_open_failed", open_error);
         }
         const auto inspection = handle.inspect();
         if (!inspection.valid) {

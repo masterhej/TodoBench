@@ -7,14 +7,14 @@ namespace todobench {
 
 std::vector<ScheduledReminder> schedule_reminders(const std::string& task_id,
                                                    const std::string& occurrence_id,
-                                                   const QDateTime& due_at,
+                                                   const InstantMs& due_at,
                                                    const std::vector<ReminderOffset>& reminders) {
     std::vector<ScheduledReminder> scheduled;
-    if (!due_at.isValid()) return scheduled;
+    if (!due_at.valid) return scheduled;
     for (const auto& reminder : reminders) {
         if (reminder.id.empty() || reminder.minutes_before < 0) continue;
         scheduled.push_back({task_id, occurrence_id, reminder.id, due_at,
-                             due_at.addSecs(-reminder.minutes_before * 60)});
+                             due_at.add_seconds(-std::int64_t{reminder.minutes_before} * 60)});
     }
     std::sort(scheduled.begin(), scheduled.end(), [](const ScheduledReminder& left, const ScheduledReminder& right) {
         if (left.fire_at != right.fire_at) return left.fire_at < right.fire_at;
@@ -37,12 +37,18 @@ std::vector<ScheduledReminder> undelivered_reminders(const std::vector<Scheduled
 }
 
 MissedReminderSummary summarize_missed_reminders(const std::vector<ScheduledReminder>& reminders,
-                                                 const QDateTime& now) {
+                                                 const InstantMs& now) {
     MissedReminderSummary summary;
+    if (!now.valid) return summary;
     for (const auto& reminder : reminders) {
-        if (!reminder.fire_at.isValid() || reminder.fire_at > now) continue;
-        if (summary.count == 0) summary.earliest = reminder.fire_at;
-        summary.latest = reminder.fire_at;
+        if (!reminder.fire_at.valid || reminder.fire_at > now) continue;
+        if (summary.count == 0) {
+            summary.earliest = reminder.fire_at;
+            summary.latest = reminder.fire_at;
+        } else {
+            if (reminder.fire_at < summary.earliest) summary.earliest = reminder.fire_at;
+            if (reminder.fire_at > summary.latest) summary.latest = reminder.fire_at;
+        }
         ++summary.count;
     }
     return summary;

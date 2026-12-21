@@ -4,8 +4,8 @@
 #include "storage/front_matter_codec.h"
 #include "storage/workspace_store.h"
 
-#include <QSaveFile>
-#include <QUuid>
+#include <nuski/core/fs.h>
+#include <nuski/core/crypto.h>
 
 #include <fstream>
 
@@ -39,11 +39,10 @@ ReconcileResult ExternalReconciler::reconcile(const TaskRecord& loaded, bool dir
     std::error_code error;
     std::filesystem::create_directories(conflict_directory, error);
     if (error) return {ExternalChange::Error, {}, {}, error.message()};
-    const auto path = conflict_directory / (loaded.id + "--disk-" + QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString() + ".md");
-    QSaveFile output(QString::fromStdString(path.string()));
-    if (!output.open(QIODevice::WriteOnly) || output.write(QByteArray::fromStdString(bytes)) != static_cast<qint64>(bytes.size()) || !output.commit()) {
-        return {ExternalChange::Error, {}, {}, output.errorString().toStdString()};
-    }
+    const auto path = conflict_directory / (loaded.id + "--disk-" + nuski::core::uuidV4() + ".md");
+    std::string message;
+    if (!nuski::core::AtomicFile::write(path, bytes, &message, true))
+        return {ExternalChange::Error, {}, {}, message};
     return {ExternalChange::Conflict, {}, path.string(), "local edits were preserved; the disk version was copied to conflicts"};
 }
 

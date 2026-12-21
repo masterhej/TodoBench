@@ -3,11 +3,14 @@
 
 #include "storage/archive_safety.h"
 
-#include <QCryptographicHash>
-#include <QFile>
-#include <QTemporaryDir>
+#include <nuski/core/crypto.h>
+
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <fstream>
 #include <limits>
@@ -26,37 +29,76 @@
 #endif
 
 namespace todobench::mdbase_transfer {
+namespace detail {
+
+std::filesystem::path from_utf8(std::string_view text) {
+    return std::filesystem::path(std::u8string(text.begin(), text.end()));
+}
+
+std::string path_utf8(const std::filesystem::path& path) {
+    const auto bytes = path.generic_u8string();
+    return {reinterpret_cast<const char*>(bytes.data()), bytes.size()};
+}
+
+std::optional<std::string> file_hash(const std::filesystem::path& path) {
+    std::ifstream input(path, std::ios::binary);
+    if (!input) return std::nullopt;
+    nuski::core::Sha256 hash;
+    std::array<char, 64 * 1024> buffer;
+    while (input) {
+        input.read(buffer.data(), buffer.size());
+        hash.update(std::string_view(buffer.data(), static_cast<size_t>(input.gcount())));
+    }
+    if (!input.eof() || input.bad()) return std::nullopt;
+    return hash.finalHex();
+}
+
+}  // namespace detail
+
 namespace {
 
 constexpr std::streamsize kCopyChunkSize = 1 << 20;
 
-QString qpath(const std::filesystem::path& path) {
-#if defined(_WIN32)
-    return QString::fromStdWString(path.wstring());
+// Keep snapshots private and create staging on the destination filesystem.
+// Only a successfully created directory can be released or cleaned up.
+class ScopedTempDir {
+public:
+    ScopedTempDir(const std::filesystem::path& parent, const std::string& prefix) {
+        auto candidate = parent / (prefix + nuski::core::uuidV4());
+#ifdef _WIN32
+        if (!std::filesystem::create_directory(candidate, error_)) {
+            if (!error_) error_ = std::make_error_code(std::errc::file_exists);
+            return;
+        }
 #else
-    const auto utf8 = path.u8string();
-    return QString::fromUtf8(reinterpret_cast<const char*>(utf8.data()),
-                             static_cast<qsizetype>(utf8.size()));
+        if (::mkdir(candidate.c_str(), 0700) != 0) {
+            error_ = {errno, std::generic_category()};
+            return;
+        }
 #endif
-}
+        path_ = std::move(candidate);
+    }
 
-std::filesystem::path fspath(const QString& path) {
-#if defined(_WIN32)
-    return std::filesystem::path(path.toStdWString());
-#else
-    const QByteArray utf8 = path.toUtf8();
-    return std::filesystem::path(std::string(utf8.constData(), utf8.size()));
-#endif
-}
+    ScopedTempDir(const ScopedTempDir&) = delete;
+    ScopedTempDir& operator=(const ScopedTempDir&) = delete;
+    ~ScopedTempDir() {
+        std::error_code ignored;
+        if (!path_.empty()) std::filesystem::remove_all(path_, ignored);
+    }
+
+    const std::filesystem::path& path() const { return path_; }
+    std::string error() const { return error_.message(); }
+    std::filesystem::path release() { return std::exchange(path_, {}); }
+
+private:
+    std::filesystem::path path_;
+    std::error_code error_;
+};
 
 std::string portable(const std::filesystem::path& path) {
-    std::string value = qpath(path).toUtf8().toStdString();
+    auto value = detail::path_utf8(path);
     std::replace(value.begin(), value.end(), '\\', '/');
     return value;
-}
-
-std::string to_hex(const QByteArray& bytes) {
-    return bytes.toHex().toStdString();
 }
 
 std::string normalize_rel(const std::filesystem::path& root,
@@ -91,25 +133,6 @@ bool cancelled(const SnapshotOptions& options) {
 
 bool report_progress(const SnapshotOptions& options, uint64_t processed, uint64_t total) {
     return !options.progress || options.progress("snapshot", processed, total);
-}
-
-std::string hash_file_hex(const std::filesystem::path& path, bool* ok) {
-    QFile file(qpath(path));
-    if (!file.open(QIODevice::ReadOnly)) {
-        *ok = false;
-        return {};
-    }
-    QCryptographicHash hash(QCryptographicHash::Sha256);
-    while (!file.atEnd()) {
-        const QByteArray chunk = file.read(kCopyChunkSize);
-        if (chunk.isEmpty() && file.error() != QFileDevice::NoError) {
-            *ok = false;
-            return {};
-        }
-        hash.addData(chunk);
-    }
-    *ok = true;
-    return to_hex(hash.result());
 }
 
 bool is_excluded_exact(const std::string& relative_path,
@@ -354,9 +377,8 @@ bool fingerprint_regular_files(const std::filesystem::path& source,
             return fail_snapshot(result, "source_changed", "source_changed",
                                  "file type changed before hashing", relative_path);
         }
-        bool hash_ok = false;
-        const std::string hash = hash_file_hex(path, &hash_ok);
-        if (!hash_ok) {
+        const auto hash = detail::file_hash(path);
+        if (!hash) {
             return fail_snapshot(result, "read_error", "read_error", "unable to read for hash",
                                  relative_path);
         }
@@ -364,7 +386,7 @@ bool fingerprint_regular_files(const std::filesystem::path& source,
         if (error) {
             return fail_snapshot(result, "stat_error", "stat_error", error.message(), relative_path);
         }
-        builder.inventory.push_back({relative_path, size, hash, true});
+        builder.inventory.push_back({relative_path, size, *hash, true});
         if (!report_progress(options, builder.inventory.size(), builder.regular_files.size())) {
             return cancel_snapshot(result, "cancelled via progress", relative_path);
         }
@@ -384,13 +406,13 @@ std::filesystem::path snapshot_parent_for(const std::filesystem::path& source) {
     }
 }
 
-bool create_frozen_root(SnapshotResult& result, QTemporaryDir& temporary_directory,
+bool create_frozen_root(SnapshotResult& result, const ScopedTempDir& temporary_directory,
                         std::filesystem::path& frozen_root) {
-    if (!temporary_directory.isValid()) {
+    if (temporary_directory.path().empty()) {
         return fail_snapshot(result, "temp_error", "temp_error",
-                             temporary_directory.errorString().toStdString());
+                             temporary_directory.error());
     }
-    frozen_root = fspath(temporary_directory.path()) / "snapshot";
+    frozen_root = temporary_directory.path() / "snapshot";
     std::error_code error;
     std::filesystem::create_directories(frozen_root, error);
     if (error) {
@@ -408,15 +430,15 @@ bool copy_bytes(const std::filesystem::path& source, const std::filesystem::path
         return fail_snapshot(result, "copy_error", "copy_error", "unable to open copy stream",
                              relative_path);
     }
-    char buffer[kCopyChunkSize];
+    std::vector<char> buffer(kCopyChunkSize);
     while (input) {
         if (cancelled(options)) {
             return cancel_snapshot(result, "cancelled during copy bytes", relative_path);
         }
-        input.read(buffer, sizeof(buffer));
+        input.read(buffer.data(), buffer.size());
         const std::streamsize count = input.gcount();
         if (count > 0) {
-            output.write(buffer, count);
+            output.write(buffer.data(), count);
         }
         if (!output) {
             return fail_snapshot(result, "copy_error", "copy_error", "write failed", relative_path);
@@ -428,7 +450,7 @@ bool copy_bytes(const std::filesystem::path& source, const std::filesystem::path
     if (!input.eof()) {
         return fail_snapshot(result, "copy_error", "copy_error", "source read failed", relative_path);
     }
-    output.flush();
+    output.close();
     if (!output) {
         return fail_snapshot(result, "copy_error", "copy_error", "destination flush failed",
                              relative_path);
@@ -438,11 +460,10 @@ bool copy_bytes(const std::filesystem::path& source, const std::filesystem::path
 
 bool verify_frozen_file(const std::filesystem::path& frozen_file,
                         const FileFingerprint& fingerprint, SnapshotResult& result) {
-    bool hash_ok = false;
-    const std::string hash = hash_file_hex(frozen_file, &hash_ok);
+    const auto hash = detail::file_hash(frozen_file);
     std::error_code error;
     const uint64_t size = std::filesystem::file_size(frozen_file, error);
-    if (hash_ok && !error && size == fingerprint.size && hash == fingerprint.sha256_hex) {
+    if (!error && size == fingerprint.size && hash == fingerprint.sha256_hex) {
         return true;
     }
     return fail_snapshot(result, "copy_verification_failed", "copy_verification_failed",
@@ -453,8 +474,8 @@ bool copy_one_fingerprint(const std::filesystem::path& source,
                           const std::filesystem::path& frozen_root,
                           const FileFingerprint& fingerprint, const SnapshotOptions& options,
                           SnapshotResult& result) {
-    const auto source_file = source / std::filesystem::path(fingerprint.relative_path);
-    const auto frozen_file = frozen_root / std::filesystem::path(fingerprint.relative_path);
+    const auto source_file = source / detail::from_utf8(fingerprint.relative_path);
+    const auto frozen_file = frozen_root / detail::from_utf8(fingerprint.relative_path);
     std::error_code error;
     const auto source_status = std::filesystem::symlink_status(source_file, error);
     if (error || source_status.type() != std::filesystem::file_type::regular) {
@@ -519,12 +540,11 @@ bool hash_current_entry(std::filesystem::recursive_directory_iterator& iterator,
         return report_current_hash_error(diagnostics, "source_changed", "source entry type changed",
                                          relative_path);
     }
-    bool hash_ok = false;
-    const std::string hash = hash_file_hex(path, &hash_ok);
-    if (!hash_ok) {
+    const auto hash = detail::file_hash(path);
+    if (!hash) {
         return report_current_hash_error(diagnostics, "read_error", "hash failed", relative_path);
     }
-    hashes.emplace(relative_path, hash);
+    hashes.emplace(relative_path, *hash);
     return true;
 }
 
@@ -588,10 +608,9 @@ bool matches_inventory(const std::unordered_map<std::string, std::string>& hashe
 bool frozen_files_match(const TransferSnapshot& snapshot,
                          std::vector<TransferDiagnostic>* diagnostics) {
     for (const auto& fingerprint : snapshot.inventory) {
-        bool hash_ok = false;
-        const auto frozen_file = snapshot.frozen_copy_root / fingerprint.relative_path;
-        const std::string hash = hash_file_hex(frozen_file, &hash_ok);
-        if (!hash_ok || hash != fingerprint.sha256_hex) {
+        const auto frozen_file = snapshot.frozen_copy_root / detail::from_utf8(fingerprint.relative_path);
+        const auto hash = detail::file_hash(frozen_file);
+        if (!hash || hash != fingerprint.sha256_hex) {
             if (diagnostics) add_diagnostic(*diagnostics, TransferSeverity::Error,
                                             "snapshot_changed", "frozen snapshot content changed",
                                             fingerprint.relative_path);
@@ -841,8 +860,7 @@ SnapshotResult capture_snapshot(const std::filesystem::path& source_root,
         !fingerprint_regular_files(source, options, result, builder)) {
         return result;
     }
-    const auto temporary_template = snapshot_parent_for(source) / ".todobench-snap-XXXXXX";
-    QTemporaryDir temporary_directory(qpath(temporary_template));
+    ScopedTempDir temporary_directory(snapshot_parent_for(source), ".todobench-snap-");
     std::filesystem::path frozen_root;
     if (!create_frozen_root(result, temporary_directory, frozen_root) ||
         !copy_frozen_snapshot(source, frozen_root, builder.inventory, options, result)) {
@@ -860,9 +878,8 @@ SnapshotResult capture_snapshot(const std::filesystem::path& source_root,
     snapshot.inventory = std::move(builder.inventory);
     snapshot.excluded = std::move(builder.excluded);
     snapshot.captured_at = std::chrono::system_clock::now();
-    snapshot.owned_temp_parent = fspath(temporary_directory.path());
+    snapshot.owned_temp_parent = temporary_directory.release();
     snapshot.owns_copy = true;
-    temporary_directory.setAutoRemove(false);
     result.snapshot = std::move(snapshot);
     result.ok = true;
     return result;
@@ -897,15 +914,12 @@ std::filesystem::path make_staged_sibling(const std::filesystem::path& destinati
             if (error_out) *error_out = error.message();
             return {};
         }
-        const auto template_path = normalized.parent_path() / ".todobench-stage-XXXXXX";
-        QTemporaryDir temporary_directory(qpath(template_path));
-        if (!temporary_directory.isValid()) {
-            if (error_out) *error_out = temporary_directory.errorString().toStdString();
+        ScopedTempDir temporary_directory(normalized.parent_path(), ".todobench-stage-");
+        if (temporary_directory.path().empty()) {
+            if (error_out) *error_out = temporary_directory.error();
             return {};
         }
-        const auto staged = fspath(temporary_directory.path());
-        temporary_directory.setAutoRemove(false);
-        return staged;
+        return temporary_directory.release();
     } catch (const std::exception& exception) {
         if (error_out) *error_out = exception.what();
         return {};

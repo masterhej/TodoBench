@@ -46,7 +46,7 @@ jobs:
             platform: macos-arm64
     env:
       VERSION: ${{ needs.stage.outputs.version }}
-      QT_QPA_PLATFORM: offscreen
+      TODOBENCH_HEADLESS: '1'
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
       - uses: ./.github/actions/setup-native
@@ -58,12 +58,11 @@ jobs:
       - run: cmake --build --preset release --parallel 3
       - name: Test release build
         run: ctest --test-dir build/release --output-on-failure --timeout 130
-      - name: Render themes at both display scales
+      - name: Render theme and workflow screenshots
         shell: bash
         run: |
-          for scale in 1 2; do
-            QT_SCALE_FACTOR="$scale" TODOBENCH_THEME_SCREENSHOTS="$PWD/build/screenshots/$scale" build/release/test_main_window themesRender themeSwitchUpdatesExistingWidgets
-          done
+          mkdir -p "$PWD/build/screenshots"
+          TODOBENCH_SCREENSHOT_DIR="$PWD/build/screenshots" build/release/test_main_window team_workspace_visual_audit_and_screenshots
       - if: runner.os == 'Linux'
         name: Linux packages
         run: |
@@ -117,10 +116,10 @@ jobs:
       - uses: actions/setup-python@42375524e23c412d93fb67b49958b491fce71c38
         with:
           python-version: '3.12'
-      - name: Install runtime test tools (no Qt SDK)
+      - name: Install runtime test tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y xvfb xauth imagemagick libfuse2 libxcb-cursor0 libxkbcommon-x11-0 libgl1 libegl1 libopengl0 zsync
+          sudo apt-get install -y xvfb xauth imagemagick libfuse2 libxcb-cursor0 libxkbcommon-x11-0 libxkbcommon0 libx11-6 libxcb1 libwayland-client0 libgl1 libegl1 libopengl0 zsync
       - name: Download exact draft packages and test
         run: |
           gh release download "v$VERSION" --pattern '*AppImage' --pattern '*AppImage.zsync' --pattern '*linux-x86_64.tar.gz' --dir candidates

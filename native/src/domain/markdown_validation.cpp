@@ -70,7 +70,7 @@ MarkdownValidationResult validate_markdown_for_visual(const std::string& markdow
     if (contains_raw_html(markdown)) {
         return {false, "visual editing is disabled for raw HTML; use Source mode for this document"};
     }
-    return {true, "cmark-gfm is unavailable; using the Qt Markdown visual subset"};
+    return {true, "cmark-gfm is unavailable; using the built-in Markdown visual subset"};
 #endif
 }
 

@@ -1,6 +1,6 @@
 {
   "name": "todobench",
-  "version-string": "0.1.0",
+  "version-string": "0.2.0",
   "builtin-baseline": "04a9d8e5212d01ee1dd9478eadd9caade4f8b0d4",
   "dependencies": [
     "cmark-gfm",
@@ -17,5 +17,5 @@
     "yaml-cpp"
   ],
   "license": "GPL-3.0-or-later",
-  "homepage": "https://github.com/Alex9001/TodoBench"
+  "homepage": "https://github.com/masterhej/TodoBench"
 }

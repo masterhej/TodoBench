@@ -1,60 +1,38 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "app/icons.h"
-#include <QAction>
-#include <QApplication>
-#include <QFile>
-#include <QIconEngine>
-#include <QPainter>
-#include <QPalette>
-#include <QSvgRenderer>
-#include <QVariant>
 
-static void initialize_icons() { Q_INIT_RESOURCE(icons); }
+#include "app/todobench_embedded_icons.h"
+
+#include <utility>
 
 namespace todobench {
-namespace {
-class PaletteIcon final : public QIconEngine {
-public:
-    explicit PaletteIcon(QString name) : name_(std::move(name)) {}
-    QIconEngine* clone() const override { return new PaletteIcon(name_); }
-    void paint(QPainter* painter, const QRect& rect, QIcon::Mode mode, QIcon::State state) override {
-        const auto palette = QApplication::palette();
-        const auto group = mode == QIcon::Disabled ? QPalette::Disabled : QPalette::Active;
-        const auto role = mode == QIcon::Selected || state == QIcon::On ? QPalette::HighlightedText : QPalette::WindowText;
-        QFile file(":/icons/lucide/" + name_ + ".svg");
-        if (!file.open(QIODevice::ReadOnly)) return;
-        auto svg = file.readAll();
-        svg.replace("currentColor", palette.color(group, role).name().toUtf8());
-        QSvgRenderer renderer(svg);
-        renderer.render(painter, QRectF(rect));
-    }
-    QPixmap pixmap(const QSize& size, QIcon::Mode mode, QIcon::State state) override {
-        QPixmap result(size);
-        result.fill(Qt::transparent);
-        QPainter painter(&result);
-        paint(&painter, QRect(QPoint(), size), mode, state);
-        return result;
-    }
-private:
-    QString name_;
-};
+
+std::string_view lucide_svg(std::string_view name) {
+    return ::embedded_lucide_svg(name).value_or(std::string_view{});
 }
-QIcon lucide_icon(const QString& name) {
-    initialize_icons();
-    return QIcon(new PaletteIcon(name));
+
+nuski::gfx::MaskImage lucide_mask(std::string_view name, unsigned px) {
+    if (px == 0) return {};
+    const auto svg = lucide_svg(name);
+    if (svg.empty()) return {};
+    return nuski::gfx::rasterizeSvgMask(svg, px, px).value_or(nuski::gfx::MaskImage{});
 }
-QIcon launcher_icon() {
-    initialize_icons();
-    return QIcon(":/icons/todobench.svg");
+
+nuski::ui::IconMask::Provider lucide_mask_provider(std::string name) {
+    return [icon_name = std::move(name)](unsigned px) { return lucide_mask(icon_name, px); };
 }
-void set_action_icon(QAction* action, const QString& name) {
-    action->setProperty("lucideName", name);
-    action->setIcon(lucide_icon(name));
+
+nuski::gfx::Image launcher_icon_image(unsigned px) {
+    if (px == 0) return {};
+    const auto svg = ::embedded_app_icon_svg();
+    if (svg.empty()) return {};
+    return nuski::gfx::rasterizeSvg(svg, px, px).value_or(nuski::gfx::Image{});
 }
-void refresh_action_icons(QObject* root) {
-    for (auto* action : root->findChildren<QAction*>()) {
-        const auto name = action->property("lucideName").toString();
-        if (!name.isEmpty()) action->setIcon(lucide_icon(name));
-    }
+
+void apply_tool_button_icon(nuski::ui::ToolButton& button, std::string name) {
+    if (lucide_svg(name).empty()) return;
+    std::string key = "lucide:" + name;
+    button.setMaskProvider(std::move(key), lucide_mask_provider(std::move(name)));
 }
-}
+
+}  // namespace todobench

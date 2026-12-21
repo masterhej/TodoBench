@@ -2,23 +2,37 @@
 #include "storage/workspace_archive.h"
 
 #include "storage/archive_safety.h"
+#include "storage/directory_names.h"
 
 #include <archive.h>
 #include <archive_entry.h>
 
-#include <QSaveFile>
-#include <QString>
-#include <QUuid>
+#include <nuski/core/crypto.h>
 
 #include <array>
+#include <clocale>
 #include <cstdint>
 #include <fstream>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <vector>
 
 namespace todobench {
 namespace {
+
+void ensure_utf8_ctype_locale() {
+#ifndef _WIN32
+    static std::once_flag initialized;
+    std::call_once(initialized, [] {
+        const char* current = std::setlocale(LC_CTYPE, nullptr);
+        if (current != nullptr && std::string_view(current) != "C" && std::string_view(current) != "POSIX") return;
+        if (std::setlocale(LC_CTYPE, "C.UTF-8") != nullptr) return;
+        if (std::setlocale(LC_CTYPE, "en_US.UTF-8") != nullptr) return;
+        std::setlocale(LC_CTYPE, "");
+    });
+#endif
+}
 
 std::string portable_name(const std::filesystem::path& path) {
     const auto utf8 = path.generic_u8string();
@@ -213,7 +227,7 @@ bool write_directory(struct archive* output, const std::filesystem::path& root, 
 bool extract_regular_file(struct archive* input, const std::filesystem::path& target, uint64_t& bytes,
                           const ArchiveLimits& limits, const ArchiveProgress& progress, const std::string& path,
                           std::string& error) {
-    std::ofstream output(target, std::ios::binary);
+    std::ofstream output(native_io_path(target), std::ios::binary);
     std::array<char, 64 * 1024> buffer{};
     la_ssize_t count = 0;
     while ((count = archive_read_data(input, buffer.data(), buffer.size())) > 0) {
@@ -247,14 +261,14 @@ bool extract_one_entry(struct archive* input, struct archive_entry* entry, const
         return false;
     }
     if (!imported_paths.add({safety.normalized_path, entry_type(entry)}, error)) return false;
-    const auto target = safety.normalized_path == "." ? staging : staging / std::filesystem::u8path(safety.normalized_path);
+    const auto target = safety.normalized_path == "." ? staging : staging / path_from_utf8(safety.normalized_path);
     std::error_code filesystem_error;
     if (entry_type(entry) == ArchiveEntryType::Directory) {
-        std::filesystem::create_directories(target, filesystem_error);
+        std::filesystem::create_directories(native_io_path(target), filesystem_error);
         if (filesystem_error) error = filesystem_error.message();
         return error.empty();
     }
-    std::filesystem::create_directories(target.parent_path(), filesystem_error);
+    std::filesystem::create_directories(native_io_path(target.parent_path()), filesystem_error);
     if (filesystem_error) {
         error = filesystem_error.message();
         return false;
@@ -322,11 +336,13 @@ ArchiveOperationResult WorkspaceArchive::export_workspace(const std::filesystem:
                                                           const std::filesystem::path& archive,
                                                           const ArchiveLimits& limits,
                                                           ArchiveProgress progress) {
+    ensure_utf8_ctype_locale();
     if (!std::filesystem::is_directory(workspace)) return {false, archive, "workspace directory does not exist"};
     const auto relative_output = std::filesystem::weakly_canonical(archive).lexically_relative(std::filesystem::canonical(workspace));
     if (!relative_output.empty() && *relative_output.begin() != "..")
         return {false, archive, "export destination must be outside the workspace"};
-    const auto temporary = archive.parent_path() / (archive.filename().string() + ".tmp-" + QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString());
+    auto temporary = archive;
+    temporary += ".tmp-" + nuski::core::uuidV4().substr(0, 12);
     struct archive* output = archive_write_new();
     archive_write_set_format_7zip(output);
     archive_write_set_options(output, "compression=lzma");
@@ -366,8 +382,10 @@ ArchiveOperationResult WorkspaceArchive::import_workspace(const std::filesystem:
                                                           const std::filesystem::path& destination,
                                                           const ArchiveLimits& limits,
                                                           ArchiveProgress progress) {
+    ensure_utf8_ctype_locale();
     if (!std::filesystem::is_regular_file(archive_path)) return {false, destination, "archive file does not exist"};
-    const auto staging = destination.parent_path() / (destination.filename().string() + ".staging-" + QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString());
+    auto staging = destination;
+    staging += ".staging-" + nuski::core::uuidV4().substr(0, 12);
     std::error_code filesystem_error;
     std::filesystem::create_directories(staging, filesystem_error);
     if (filesystem_error) return {false, destination, filesystem_error.message()};

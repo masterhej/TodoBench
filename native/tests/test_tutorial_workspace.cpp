@@ -1,29 +1,24 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-#include "storage/workspace_store.h"
-#include "storage/workspace_scanner.h"
-#include "storage/workspace_archive.h"
-#include "storage/settings_codec.h"
 #include "domain/filter.h"
+#include "domain/time_types.h"
+#include "storage/settings_codec.h"
+#include "storage/workspace_archive.h"
+#include "storage/workspace_scanner.h"
+#include "storage/workspace_store.h"
+#include "tb_test.h"
 
-#include <QDate>
 #include <yaml-cpp/yaml.h>
-#include <QTemporaryDir>
-#include <QTest>
+
 #include <algorithm>
+#include <cstddef>
+#include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <set>
+#include <string>
+#include <variant>
 
 using namespace todobench;
-
-class TutorialWorkspaceTest final : public QObject {
-    Q_OBJECT
-private slots:
-    void optOutIsEmpty();
-    void optInPersistsTutorial();
-    void protectsExistingFiles();
-    void failureLeavesNoWorkspace();
-    void archivePreservesTutorial();
-};
 
 namespace {
 std::string read(const std::filesystem::path& path) {
@@ -31,7 +26,19 @@ std::string read(const std::filesystem::path& path) {
     return {std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>()};
 }
 
+bool count_tutorial_attachments(const TaskRecord& task, int& attachments) {
+    const auto assets = std::filesystem::path(task.source_path).parent_path() / "assets";
+    if (!std::filesystem::exists(assets)) return true;
+    for (const auto& file : std::filesystem::directory_iterator(assets)) {
+        if (task.body.find("assets/" + file.path().filename().string()) == std::string::npos) return false;
+        if (read(file.path()).find("tutorial attachment") == std::string::npos) return false;
+        ++attachments;
+    }
+    return true;
+}
+
 bool tutorial_tasks_are_valid(const WorkspaceSnapshot& snapshot) {
+    const auto today = CivilDate::current_local_date();
     std::set<TaskStatus> states;
     int children = 0;
     int repeating = 0;
@@ -43,15 +50,10 @@ bool tutorial_tasks_are_valid(const WorkspaceSnapshot& snapshot) {
         children += !task.parent_id.empty();
         if (YAML::Load(task.recurrence_yaml).IsMap()) {
             ++repeating;
-            if (QDate::fromString(QString::fromStdString(task.due_yaml), Qt::ISODate) <= QDate::currentDate()) return false;
+            const auto due = CivilDate::parse_iso_date(task.due_yaml);
+            if (!due.valid() || due <= today) return false;
         }
-        const auto assets = std::filesystem::path(task.source_path).parent_path() / "assets";
-        if (!std::filesystem::exists(assets)) continue;
-        for (const auto& file : std::filesystem::directory_iterator(assets)) {
-            if (task.body.find("assets/" + file.path().filename().string()) == std::string::npos) return false;
-            if (read(file.path()).find("tutorial attachment") == std::string::npos) return false;
-            ++attachments;
-        }
+        if (!count_tutorial_attachments(task, attachments)) return false;
     }
     return states.size() == 5 && children == 2 && repeating == 1 && attachments == 1;
 }
@@ -60,8 +62,10 @@ bool tutorial_settings_are_valid(const std::filesystem::path& root, const Worksp
     const auto loaded = load_settings(root / "settings.json");
     if (!std::holds_alternative<Settings>(loaded)) return false;
     const auto& settings = std::get<Settings>(loaded);
-    if (settings.tag_colors.empty() || settings.saved_views.size() != 2 || settings.open_view_tabs.size() != 4) return false;
-    const auto& active = settings.open_view_tabs.at(settings.active_view_tab);
+    if (settings.tag_colors.empty() || settings.saved_views.size() != 2 || settings.open_view_tabs.size() != 4) {
+        return false;
+    }
+    const auto& active = settings.open_view_tabs.at(static_cast<std::size_t>(settings.active_view_tab));
     if (!snapshot.tasks.contains(active.selected_task_id)) return false;
     const auto& welcome = snapshot.tasks.at(active.selected_task_id);
     if (!welcome.title.starts_with("01 Start here")) return false;
@@ -82,8 +86,8 @@ bool projects_are_valid(const WorkspaceSnapshot& snapshot) {
     for (const auto& [id, project] : snapshot.projects) {
         nested += !project.parent_id.empty();
         if (project.display_name != "Inbox") continue;
-        for (const auto& [task_id, task] : snapshot.tasks) {
-            if (task.project_id == id) return false;
+        for (const auto& task_entry : snapshot.tasks) {
+            if (task_entry.second.project_id == id) return false;
         }
     }
     return nested == 1;
@@ -98,60 +102,64 @@ bool same_files(const std::filesystem::path& left, const std::filesystem::path& 
 }
 }  // namespace
 
-void TutorialWorkspaceTest::optOutIsEmpty() {
-    QTemporaryDir temporary;
-    const auto root = std::filesystem::path(temporary.path().toStdString()) / "empty";
-    QCOMPARE(WorkspaceStore::create_workspace(root, "Empty").status, SaveStatus::Saved);
+TB_TEST(optOutIsEmpty) {
+    tb::test::TempDir temporary;
+    TB_VERIFY(temporary.is_valid());
+    const auto root = temporary.path() / "empty";
+    TB_COMPARE(WorkspaceStore::create_workspace(root, "Empty").status, SaveStatus::Saved);
     const auto snapshot = WorkspaceScanner{}.scan(root);
-    QCOMPARE(snapshot.projects.size(), size_t(1));
-    QVERIFY(snapshot.tasks.empty());
+    TB_COMPARE(snapshot.projects.size(), std::size_t(1));
+    TB_VERIFY(snapshot.tasks.empty());
 }
 
-void TutorialWorkspaceTest::optInPersistsTutorial() {
-    QTemporaryDir temporary;
-    const auto root = std::filesystem::path(temporary.path().toStdString()) / "tutorial";
-    std::filesystem::create_directory(root); // Empty pre-existing destinations are supported too.
+TB_TEST(optInPersistsTutorial) {
+    tb::test::TempDir temporary;
+    TB_VERIFY(temporary.is_valid());
+    const auto root = temporary.path() / "tutorial";
+    std::filesystem::create_directory(root);  // Empty pre-existing destinations are supported too.
     const auto result = WorkspaceStore::create_workspace(root, "Practice", true);
-    qInfo("%s", result.message.c_str());
-    QCOMPARE(result.status, SaveStatus::Saved);
+    TB_COMPARE(result.status, SaveStatus::Saved);
     const auto snapshot = WorkspaceScanner{}.scan(root);
-    QCOMPARE(snapshot.projects.size(), size_t(3));
-    QCOMPARE(snapshot.tasks.size(), size_t(13));
-    QVERIFY(snapshot.diagnostics.empty());
-    QVERIFY(projects_are_valid(snapshot));
-    QVERIFY(tutorial_tasks_are_valid(snapshot));
-    QVERIFY(tutorial_settings_are_valid(root, snapshot));
+    TB_COMPARE(snapshot.projects.size(), std::size_t(3));
+    TB_COMPARE(snapshot.tasks.size(), std::size_t(13));
+    TB_VERIFY(snapshot.diagnostics.empty());
+    TB_VERIFY(projects_are_valid(snapshot));
+    TB_VERIFY(tutorial_tasks_are_valid(snapshot));
+    TB_VERIFY(tutorial_settings_are_valid(root, snapshot));
 }
 
-void TutorialWorkspaceTest::protectsExistingFiles() {
-    QTemporaryDir temporary;
-    const auto root = std::filesystem::path(temporary.path().toStdString());
+TB_TEST(protectsExistingFiles) {
+    tb::test::TempDir temporary;
+    TB_VERIFY(temporary.is_valid());
+    const auto root = temporary.path();
     std::ofstream(root / "keep.txt") << "existing data";
-    QCOMPARE(WorkspaceStore::create_workspace(root, "Practice", true).status, SaveStatus::Error);
-    QCOMPARE(read(root / "keep.txt"), std::string("existing data"));
-    QVERIFY(!std::filesystem::exists(root / "settings.json"));
+    TB_COMPARE(WorkspaceStore::create_workspace(root, "Practice", true).status, SaveStatus::Error);
+    TB_COMPARE(read(root / "keep.txt"), std::string("existing data"));
+    TB_VERIFY(!std::filesystem::exists(root / "settings.json"));
 }
 
-void TutorialWorkspaceTest::failureLeavesNoWorkspace() {
-    QTemporaryDir temporary;
-    const auto parent = std::filesystem::path(temporary.path().toStdString());
+TB_TEST(failureLeavesNoWorkspace) {
+    tb::test::TempDir temporary;
+    TB_VERIFY(temporary.is_valid());
+    const auto parent = temporary.path();
     std::ofstream(parent / "file") << "not a directory";
     const auto root = parent / "file" / "workspace";
-    QCOMPARE(WorkspaceStore::create_workspace(root, "Practice", true).status, SaveStatus::Error);
-    QCOMPARE(read(parent / "file"), std::string("not a directory"));
-    QCOMPARE(std::distance(std::filesystem::directory_iterator(parent), std::filesystem::directory_iterator{}), 1);
+    TB_COMPARE(WorkspaceStore::create_workspace(root, "Practice", true).status, SaveStatus::Error);
+    TB_COMPARE(read(parent / "file"), std::string("not a directory"));
+    TB_COMPARE(std::distance(std::filesystem::directory_iterator(parent), std::filesystem::directory_iterator{}),
+               std::ptrdiff_t(1));
 }
 
-void TutorialWorkspaceTest::archivePreservesTutorial() {
-    QTemporaryDir temporary;
-    const auto parent = std::filesystem::path(temporary.path().toStdString());
+TB_TEST(archivePreservesTutorial) {
+    tb::test::TempDir temporary;
+    TB_VERIFY(temporary.is_valid());
+    const auto parent = temporary.path();
     const auto root = parent / "original";
-    QCOMPARE(WorkspaceStore::create_workspace(root, "Practice", true).status, SaveStatus::Saved);
-    QVERIFY(WorkspaceArchive::export_workspace(root, parent / "tutorial.7z").success);
-    QVERIFY(WorkspaceArchive::import_workspace(parent / "tutorial.7z", parent / "restored").success);
-    QVERIFY(same_files(root, parent / "restored"));
-    QVERIFY(WorkspaceScanner{}.scan(parent / "restored").diagnostics.empty());
+    TB_COMPARE(WorkspaceStore::create_workspace(root, "Practice", true).status, SaveStatus::Saved);
+    TB_VERIFY(WorkspaceArchive::export_workspace(root, parent / "tutorial.7z").success);
+    TB_VERIFY(WorkspaceArchive::import_workspace(parent / "tutorial.7z", parent / "restored").success);
+    TB_VERIFY(same_files(root, parent / "restored"));
+    TB_VERIFY(WorkspaceScanner{}.scan(parent / "restored").diagnostics.empty());
 }
 
-QTEST_GUILESS_MAIN(TutorialWorkspaceTest)
-#include "test_tutorial_workspace.moc"
+TB_TEST_MAIN()

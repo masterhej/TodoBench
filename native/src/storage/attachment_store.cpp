@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "storage/attachment_store.h"
 #include "storage/command_transaction.h"
+#include "storage/directory_names.h"
 
-#include <QUuid>
+#include <nuski/core/crypto.h>
 
 #include <cctype>
 #include <fstream>
@@ -39,7 +40,7 @@ AttachmentResult AttachmentStore::import_bytes(const std::filesystem::path& task
             return {false, {}, {}, "attachment extension contains unsafe characters"};
         }
     }
-    const auto filename = QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString() + extension;
+    const auto filename = nuski::core::uuidV4() + extension;
     const auto assets = task_directory / "assets";
     if (auto* transaction = CommandTransaction::current()) {
         const auto destination = assets / filename;
@@ -47,10 +48,10 @@ AttachmentResult AttachmentStore::import_bytes(const std::filesystem::path& task
         return {true, "assets/" + filename, destination.string(), {}};
     }
     std::error_code error;
-    std::filesystem::create_directories(assets, error);
+    std::filesystem::create_directories(native_io_path(assets), error);
     if (error) return {false, {}, {}, error.message()};
     const auto destination = assets / filename;
-    std::ofstream output(destination, std::ios::binary);
+    std::ofstream output(native_io_path(destination), std::ios::binary);
     if (!output) return {false, {}, {}, "unable to write attachment"};
     output.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
     if (!output) return {false, {}, {}, "unable to write attachment"};

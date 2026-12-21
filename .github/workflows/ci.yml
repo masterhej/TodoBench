@@ -3,7 +3,6 @@ name: CI
 on:
   workflow_call:
   workflow_dispatch:
-
 permissions:
   contents: read
 concurrency:
@@ -36,7 +35,7 @@ jobs:
       - run: cmake --build --preset dev --parallel 3
       - run: ctest --preset dev --output-on-failure --timeout 130
         env:
-          QT_QPA_PLATFORM: offscreen
+          TODOBENCH_HEADLESS: '1'
       - if: runner.os == 'Linux'
         run: python scripts/check-quality.py --build-dir build/dev
   sanitizers:
@@ -48,7 +47,7 @@ jobs:
       - run: cmake --build --preset asan --parallel 3
       - run: ctest --preset asan --output-on-failure --timeout 130
         env:
-          QT_QPA_PLATFORM: offscreen
+          TODOBENCH_HEADLESS: '1'
   required-gate:
     if: always()
     needs: [workflow-lint, native, sanitizers]

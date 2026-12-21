@@ -40,4 +40,4 @@ body:
         launch output, Activity Monitor → TodoBench → Sample Process while hung, or the
         relevant Console crash report if it exits. For builds supporting diagnostics,
         include --diagnostics output, startup logs, and whether --safe-start opens.
-        Copyable installed-app commands: https://github.com/Alex9001/TodoBench/blob/main/docs/packaging.md#macos-startup-troubleshooting
+        Copyable installed-app commands: https://github.com/masterhej/TodoBench/blob/main/docs/packaging.md#macos-startup-troubleshooting

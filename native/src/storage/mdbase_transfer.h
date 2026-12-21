@@ -7,15 +7,21 @@
 #include <functional>
 #include <optional>
 #include <string>
+#include <string_view>
+#include <cstdint>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <variant>
 #include <vector>
 
-#include <QJsonObject>
-
 namespace todobench::mdbase_transfer {
+
+namespace detail {
+std::filesystem::path from_utf8(std::string_view text);
+std::string path_utf8(const std::filesystem::path& path);
+std::optional<std::string> file_hash(const std::filesystem::path& path);
+}  // namespace detail
 
 // ---- Stable diagnostic codes (UI must not parse English messages) ----
 
@@ -74,7 +80,7 @@ struct TransferSnapshot {
     std::vector<std::string> excluded;          // relative paths excluded (cache/lock)
     std::chrono::system_clock::time_point captured_at;
     // Lifetime: caller keeps TransferSnapshot alive; destructor removes frozen_copy_root if owned.
-    std::filesystem::path owned_temp_parent;    // QTemporaryDir-like parent to clean
+    std::filesystem::path owned_temp_parent;    // temporary parent to clean
     bool owns_copy{false};
 
     ~TransferSnapshot();

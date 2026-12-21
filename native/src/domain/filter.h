@@ -2,8 +2,7 @@
 #pragma once
 
 #include "domain/model.h"
-
-#include <QDate>
+#include "domain/time_types.h"
 
 #include <optional>
 #include <string>
@@ -22,8 +21,8 @@ struct FilterSpec {
     std::vector<std::string> project_ids;
     std::vector<TaskStatus> statuses;
     std::vector<Priority> priorities;
-    std::optional<QDate> due_from;
-    std::optional<QDate> due_to;
+    std::optional<CivilDate> due_from;
+    std::optional<CivilDate> due_to;
     bool include_subprojects{true};
     bool include_archived{false};
     std::string due_period;
@@ -38,9 +37,10 @@ FilterCompileResult compile_filter(const std::string& expression);
 std::vector<std::string> filter_tokens(const std::string& expression);
 std::vector<std::string> filter_token_values(const std::string& expression);
 std::string quote_filter_token(const std::string& token);
-bool matches_filter(const TaskRecord& task, const FilterSpec& spec, const QDate& today = QDate{});
+bool matches_filter(const TaskRecord& task, const FilterSpec& spec, const CivilDate& today = {});
 bool matches_filter(const TaskRecord& task, const FilterSpec& spec,
-                    const std::unordered_map<std::string, ProjectRecord>& projects, const QDate& today = QDate{});
+                    const std::unordered_map<std::string, ProjectRecord>& projects,
+                    const CivilDate& today = {});
 FilterSpec expand_project_filter(const FilterSpec& spec, const std::unordered_map<std::string, ProjectRecord>& projects);
 
 }  // namespace todobench

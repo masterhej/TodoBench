@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "domain/filter.h"
 
-#include <QChar>
-#include <QString>
+#include <nuski/core/unicode_norm.h>
 
 #include <algorithm>
 #include <cctype>
 #include <sstream>
+#include <string_view>
 
 namespace todobench {
 namespace {
@@ -37,26 +37,36 @@ std::vector<std::string> tokenize(const std::string& expression) {
     return tokens;
 }
 
-std::string normalized(const std::string& value) {
-    if (std::all_of(value.data(), value.data() + value.size(), [](unsigned char ch) { return ch < 128; })) {
-        auto result = value;
-        for (size_t index = 0; index < result.size(); ++index) {
-            auto& ch = result.data()[index];
-            if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch + ('a' - 'A'));
-        }
-        return result;
+std::string_view trim_ascii(std::string_view text) {
+    while (!text.empty() && std::isspace(static_cast<unsigned char>(text.front()))) {
+        text.remove_prefix(1);
     }
-    return QString::fromUtf8(value.data(), static_cast<qsizetype>(value.size()))
-        .normalized(QString::NormalizationForm_KC).toCaseFolded().toUtf8().toStdString();
+    while (!text.empty() && std::isspace(static_cast<unsigned char>(text.back()))) {
+        text.remove_suffix(1);
+    }
+    return text;
+}
+
+std::string ascii_lower(std::string value) {
+    for (char& ch : value) {
+        if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch + ('a' - 'A'));
+    }
+    return value;
+}
+
+std::string normalized(const std::string& value) {
+    const bool ascii = std::all_of(value.begin(), value.end(), [](unsigned char ch) { return ch < 128; });
+    if (ascii || !nuski::core::isValidUtf8(value)) return ascii_lower(value);
+    return nuski::core::caseFold(nuski::core::normalizeNfkc(value));
 }
 
 bool contains(const std::vector<std::string>& values, const std::string& value) {
     return std::find(values.begin(), values.end(), value) != values.end();
 }
 
-bool parse_date(const std::string& value, std::optional<QDate>& target) {
-    const auto date = QDate::fromString(QString::fromStdString(value), Qt::ISODate);
-    if (!date.isValid()) return false;
+bool parse_date(const std::string& value, std::optional<CivilDate>& target) {
+    const auto date = CivilDate::parse_iso_date(value);
+    if (!date.valid()) return false;
     target = date;
     return true;
 }
@@ -83,20 +93,24 @@ bool parse_priority_list(const std::string& value, std::vector<Priority>& output
     return !output.empty();
 }
 
-bool period_matches(const QDate& date, const std::string& period, const QDate& reference_date) {
+bool period_matches(const CivilDate& date, const std::string& period, const CivilDate& reference_date) {
     if (period.empty()) return true;
-    const auto today = reference_date.isValid() ? reference_date : QDate::currentDate();
+    const auto today = reference_date.valid() ? reference_date : CivilDate::current_local_date();
+    if (!today.valid()) return false;
     if (period == "today") return date == today;
     if (period == "overdue") return date < today;
-    if (period == "upcoming") return date > today && date <= today.addDays(7);
+    if (period == "upcoming") {
+        const auto horizon = today.add_days(7);
+        return date > today && horizon.valid() && date <= horizon;
+    }
     return true;
 }
 
-bool due_matches(const TaskRecord& task, const FilterSpec& spec, const QDate& today) {
+bool due_matches(const TaskRecord& task, const FilterSpec& spec, const CivilDate& today) {
     if (!spec.due_from && !spec.due_to && spec.due_period.empty()) return true;
     if (task.due_yaml.empty() || task.due_yaml == "null") return false;
-    const auto date = QDate::fromString(QString::fromStdString(task.due_yaml).trimmed(), Qt::ISODate);
-    if (!date.isValid()) return false;
+    const auto date = CivilDate::parse_iso_date(trim_ascii(task.due_yaml));
+    if (!date.valid()) return false;
     if (!period_matches(date, spec.due_period, today)) return false;
     if (spec.due_from && date < *spec.due_from) return false;
     return !spec.due_to || date <= *spec.due_to;
@@ -255,7 +269,7 @@ FilterCompileResult compile_filter(const std::string& expression) {
     return result;
 }
 
-bool matches_filter(const TaskRecord& task, const FilterSpec& spec, const QDate& today) {
+bool matches_filter(const TaskRecord& task, const FilterSpec& spec, const CivilDate& today) {
     if (!title_matches(task, spec)) return false;
     if (!spec.project_ids.empty() && !contains(spec.project_ids, task.project_id)) return false;
     if (!spec.statuses.empty() && std::find(spec.statuses.begin(), spec.statuses.end(), task.status) == spec.statuses.end()) return false;
@@ -279,7 +293,8 @@ FilterSpec expand_project_filter(const FilterSpec& spec, const std::unordered_ma
 }
 
 bool matches_filter(const TaskRecord& task, const FilterSpec& spec,
-                    const std::unordered_map<std::string, ProjectRecord>& projects, const QDate& today) {
+                    const std::unordered_map<std::string, ProjectRecord>& projects,
+                    const CivilDate& today) {
     if (!spec.include_archived && project_is_archived(task.project_id, projects)) return false;
     if (spec.project_ids.empty() || !spec.include_subprojects) return matches_filter(task, spec, today);
     return matches_filter(task, expand_project_filter(spec, projects), today);

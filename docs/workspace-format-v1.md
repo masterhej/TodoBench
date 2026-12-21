@@ -202,7 +202,7 @@ and false for older views without that field. Filters use the TodoBench filter s
 evaluating it.
 
 Keyboard binding: `command_id` string (empty entries ignored), `shortcut`
-Qt portable key-sequence string (empty), `context` string (`global` by default).
+portable key-sequence string (empty), `context` string (`global` by default).
 Recognized IDs are `task.create`, `task.new_subtask`, `task.duplicate`, `task.move`,
 `task.trash`, `task.complete` (context `task_list`), and `view.open`,
 `view.close`, `workspace.refresh` (context `global`).
@@ -213,13 +213,13 @@ Formatting rule: `name` string (empty entries ignored), `enabled` boolean (true)
 object of optional `foreground`/`background` color strings and `bold`, `italic`,
 `strikethrough` booleans. An absent optional predicate does not constrain matches;
 an absent appearance value leaves that style unchanged. Rules apply in order.
-Colors use Qt color syntax; `#RRGGBB` is the portable recommended representation.
+Colors use `#RRGGBB` hex or standard CSS/SVG color names; `#RRGGBB` is the portable recommended representation.
 Theme color roles are `window`, `surface`, `alternate`, `text`, `muted`,
 `button`, `button_text`, `accent`, `selected_text`, `border`, and `link`.
 Custom project icon paths may not be usable on another machine; preserve them.
 
 Machine preferences (recent workspaces, login/tray preferences, instance state)
-use platform-local Qt settings, outside the workspace and outside exports.
+use platform-local INI settings, outside the workspace and outside exports.
 
 ## Attachments and support material
 
@@ -244,7 +244,7 @@ operations from untrusted imported material. No automatic merge is specified.
 
 1. Read each file once in binary mode; parse and compute SHA-256 from those same
    bytes. Inspecting must not rewrite files.
-2. Coordinate local writers using `.todobench/workspace.lock` (Qt `QLockFile`
+2. Coordinate local writers using `.todobench/workspace.lock` (process-ID lockfile
    format). TodoBench holds this while a workspace is open; another TodoBench
    process opens read-only. Independent clients should edit while TodoBench is
    closed or honor this lock. Do not delete a live lock. This is local writer

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
-#include <QDateTime>
+#include "domain/time_types.h"
 
 #include <set>
 
@@ -15,12 +15,13 @@ struct RecurrenceRule {
     RecurrenceMode mode{RecurrenceMode::FixedCalendar};
     int interval{1};
     RecurrenceUnit unit{RecurrenceUnit::Days};
-    std::set<Qt::DayOfWeek> weekdays;
+    std::set<int> weekdays;
     int month_day{0};
     int month{0};
     bool reset_checklist{true};
 };
 
-QDateTime next_occurrence(const RecurrenceRule& rule, const QDateTime& anchor, const QDateTime& completion);
+ZonedDateTime next_occurrence(const RecurrenceRule& rule, const ZonedDateTime& anchor,
+                              const ZonedDateTime& completion);
 
 }  // namespace todobench

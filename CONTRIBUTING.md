@@ -4,7 +4,7 @@ Bug reports, documentation improvements, and focused code changes are welcome.
 
 ## Report a problem
 
-[Open an issue](https://github.com/Alex9001/TodoBench/issues) with your TodoBench
+[Open an issue](https://github.com/masterhej/TodoBench/issues) with your TodoBench
 version, operating system, installation format, steps to reproduce, and expected
 and actual behavior. For appearance issues, include the starting theme, target
 theme, display scaling, and a screenshot if useful. Use a small fictional

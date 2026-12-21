@@ -1,19 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Small process boundary used by the independent TypeScript interoperability test.
 #include "app/workspace_controller.h"
+#include "storage/mdbase_bridge_client.h"
 #include "storage/mdbase_export.h"
 #include "storage/mdbase_import.h"
 #include "storage/mdbase_transfer.h"
 #include "storage/workspace_scanner.h"
 #include "storage/workspace_store.h"
 
-#include <QCoreApplication>
-#include <QFile>
-#include <QJsonDocument>
-#include <QJsonObject>
+#include <nuski/core/json.h>
 
 #include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <iterator>
 #include <string>
 
 using namespace todobench;
@@ -21,42 +21,38 @@ using namespace todobench::mdbase_transfer;
 
 namespace {
 
-QString qpath(const std::filesystem::path& path) {
-#ifdef _WIN32
-    return QString::fromStdWString(path.wstring());
-#else
-    const auto value = path.u8string();
-    return QString::fromUtf8(reinterpret_cast<const char*>(value.data()),
-                             static_cast<qsizetype>(value.size()));
-#endif
-}
+using nuski::core::JsonValue;
 
 std::string relative_path(const std::filesystem::path& path,
                           const std::filesystem::path& root) {
     return std::filesystem::relative(path, root).generic_string();
 }
 
-bool write_manifest(const std::filesystem::path& path, const QJsonObject& manifest) {
-    QFile file(qpath(path));
-    if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+bool write_manifest(const std::filesystem::path& path, const JsonValue::Object& manifest) {
+    std::ofstream file(path, std::ios::binary | std::ios::trunc);
+    if (!file) {
         std::cerr << "cannot write manifest\n";
         return false;
     }
-    const QByteArray bytes = QJsonDocument(manifest).toJson(QJsonDocument::Indented);
-    if (file.write(bytes) != bytes.size() || !file.flush()) {
+    const std::string bytes = JsonValue(manifest).serialize(4) + '\n';
+    file.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    file.flush();
+    if (!file) {
         std::cerr << "cannot finish manifest\n";
         return false;
     }
     return true;
 }
 
-QJsonObject read_manifest(const std::filesystem::path& path) {
-    QFile file(qpath(path));
-    if (!file.open(QIODevice::ReadOnly)) return {};
-    QJsonParseError parse_error;
-    const auto document = QJsonDocument::fromJson(file.readAll(), &parse_error);
-    if (parse_error.error != QJsonParseError::NoError || !document.isObject()) return {};
-    return document.object();
+JsonValue::Object read_manifest(const std::filesystem::path& path) {
+    std::ifstream file(path, std::ios::binary);
+    if (!file) return {};
+    const std::string content((std::istreambuf_iterator<char>(file)),
+                              std::istreambuf_iterator<char>());
+    const auto document = JsonValue::parse(content);
+    if (!document) return {};
+    const auto* object = document->getIf<JsonValue::Object>();
+    return object ? *object : JsonValue::Object{};
 }
 
 bool valid_import_arguments(const std::string& child_id, const std::string& parent_id,
@@ -120,13 +116,13 @@ int export_fixture(const std::filesystem::path& workspace,
         return 1;
     }
 
-    QJsonObject manifest;
-    manifest["parent_id"] = QString::fromStdString(parent_id);
-    manifest["child_id"] = QString::fromStdString(child_id);
-    manifest["project_id"] = QString::fromStdString(project_id);
-    manifest["parent_path"] = QString::fromStdString(relative_path(parent_it->second.source_path, workspace));
-    manifest["child_path"] = QString::fromStdString(relative_path(child_it->second.source_path, workspace));
-    manifest["project_path"] = QString::fromStdString(relative_path(project_it->second.source_path, workspace));
+    JsonValue::Object manifest;
+    manifest["parent_id"] = parent_id;
+    manifest["child_id"] = child_id;
+    manifest["project_id"] = project_id;
+    manifest["parent_path"] = relative_path(parent_it->second.source_path, workspace);
+    manifest["child_path"] = relative_path(child_it->second.source_path, workspace);
+    manifest["project_path"] = relative_path(project_it->second.source_path, workspace);
     manifest["expected_record_count"] = 3;
     return write_manifest(manifest_path, manifest) ? 0 : 1;
 }
@@ -134,9 +130,9 @@ int export_fixture(const std::filesystem::path& workspace,
 int import_and_check(const std::filesystem::path& collection,
                      const std::filesystem::path& workspace,
                      const std::filesystem::path& manifest_path) {
-    const QJsonObject manifest = read_manifest(manifest_path);
-    const std::string child_id = manifest.value("child_id").toString().toStdString();
-    const std::string parent_id = manifest.value("parent_id").toString().toStdString();
+    const JsonValue::Object manifest = read_manifest(manifest_path);
+    const std::string child_id = mdbase::json::get<std::string>(manifest, "child_id");
+    const std::string parent_id = mdbase::json::get<std::string>(manifest, "parent_id");
     if (!valid_import_arguments(child_id, parent_id, workspace)) {
         std::cerr << "invalid import-check arguments\n";
         return 2;
@@ -174,10 +170,9 @@ int import_and_check(const std::filesystem::path& collection,
     return 0;
 }
 
-} // namespace
+}  // namespace
 
 int main(int argc, char** argv) {
-    QCoreApplication application(argc, argv);
     if (argc != 5) {
         std::cerr << "usage: mdbase_transfer_driver <export-fixture|import-check> <source> <destination> <manifest>\n";
         return 2;

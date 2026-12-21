@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "storage/schedule_validation.h"
-#include <QDate>
-#include <QString>
+#include "domain/time_types.h"
 #include <limits>
 #include <set>
 #include <stdexcept>
@@ -47,8 +46,8 @@ void reminders(const YAML::Node& node) {
 void validate_schedule(const YAML::Node& metadata) {
     const auto due = metadata["due"];
     if (due && !due.IsNull()) {
-        const auto value = QString::fromStdString(due.as<std::string>());
-        if (value.size() != 10 || !QDate::fromString(value, Qt::ISODate).isValid())
+        const auto value = due.as<std::string>();
+        if (value.size() != 10 || !CivilDate::parse_iso_date(value).valid())
             throw std::runtime_error("due must be an ISO date (YYYY-MM-DD) or null");
     }
     recurrence(metadata["recurrence"]);

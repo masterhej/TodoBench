@@ -1,274 +1,248 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
-#include "app/workspace_controller.h"
+#include "app/desktop_notifications.h"
 #include "app/markdown_editor.h"
+#include "app/task_presentation.h"
+#include "app/workspace_controller.h"
 #include "domain/filter_session.h"
 #include "domain/project_filter_labels.h"
-#include "domain/task_sort.h"
 #include "domain/reminder_scheduler.h"
-#include "storage/settings_codec.h"
-
 #include "storage/workspace_lock.h"
 #include "storage/workspace_monitor.h"
 
-#include <QMainWindow>
-#include <QDate>
-
-#include <memory>
-
-class QAction;
-class QCloseEvent;
-class QModelIndex;
-class QComboBox;
-class QCalendarWidget;
-class QLabel;
-class QLineEdit;
-class QListWidget;
-class QToolButton;
-class QImage;
-class QMenu;
-class QHBoxLayout;
-class QPlainTextEdit;
-class QPushButton;
-class QStandardItemModel;
-class QSystemTrayIcon;
-class QSplitter;
-class QStackedWidget;
-class QTabBar;
-class QTimer;
-class QToolBar;
-class QTreeView;
+#include <nuski/ui/app_chrome.h>
+#include <nuski/ui/desktop_controls.h>
+#include <nuski/ui/virtual_list.h>
+#include <nuski/window/window.h>
 
 namespace todobench {
 
-class TaskTreeView;
+struct WorkspaceRecipe;
 
-class MainWindow final : public QMainWindow {
-public:
-    explicit MainWindow(QWidget* parent = nullptr);
-    ~MainWindow() override;
-    void open_workspace(const std::filesystem::path& root);
-    void start_session(const std::filesystem::path& requested = {}, bool safe_start = false);
-    QString startup_state() const;
-
-protected:
-    void closeEvent(QCloseEvent* event) override;
-
-private:
-    void create_actions();
-    void create_layout();
-    QWidget* create_task_header(QWidget* parent);
-    void create_detail_pane();
-    QWidget* create_task_properties(QWidget* parent);
-    QToolButton* create_due_button(QWidget* parent);
-    void set_due_date(const QDate& date);
-    void update_detail_sections();
-    void update_property_buttons();
-    void set_details_visible(bool visible);
-    void show_details();
-    void set_task_layout(const QString& layout);
-    void apply_view_layout();
-    void change_current_status(TaskStatus status);
-    void populate_task_menu(QMenu* menu);
-    void show_task_menu(const QModelIndex& index, const QPoint& position);
-    void update_selection_bar();
-    void remember_expansion(const QModelIndex& index, bool expanded);
-    void choose_workspace(bool create_new);
-    void show_onboarding(bool new_only = false, const QString& notice = {});
-    void export_workspace_archive();
-    void import_workspace_archive();
-    void export_as_mdbase();
-    void import_from_mdbase();
-    void refresh_view();
-    void update_detail_availability();
-    void update_filter(const QString& expression);
-    void refresh_filter_chips();
-    void refresh_project_filter();
-    void remove_filter_token(size_t index);
-    void clear_filter();
-    void save_current_view();
-    void open_saved_view();
-    void new_view_tab();
-    QWidget* create_tab_controls(QWidget* parent);
-    void populate_tab_menu(QMenu* menu);
-    void add_tab_menu_action(QMenu* menu, const QString& label, const OpenViewTab& tab,
-                             bool match_presentation = false);
-    void open_view_tab(const OpenViewTab& tab, bool match_presentation = false);
-    void show_task_outside_view();
-    void delete_saved_view();
-    void set_sort(TaskSort sort);
-    void set_theme(const QString& theme);
-    void set_density(const QString& density);
-    void set_keyboard_preset(const QString& preset);
-    void apply_keyboard_overrides();
-    void switch_view(int index);
-    void close_view(int index);
-    void sync_active_view();
-    void restore_view_tabs();
-    int add_view_tab(const OpenViewTab& tab);
-    void load_settings();
-    void persist_settings();
-    void select_task(const std::string& task_id);
-    void save_current_task();
-    void create_task();
-    std::string creation_project_id() const;
-    void create_subtask();
-    void duplicate_current_task();
-    void create_project();
-    void rename_current_project();
-    void archive_current_project();
-    void unarchive_project();
-    std::string project_for_action(bool archived_only = false);
-    void create_daily_actions(QMenu* menu);
-    void create_bulk_actions(QMenu* menu);
-    void bulk_change_status(TaskStatus status);
-    void bulk_change_priority(Priority priority);
-    void bulk_trash_selected();
-    void show_reminder_inbox();
-    void update_reminder_badge();
-    void persist_reminder_state();
-    std::vector<ScheduledReminder> pending_reminders() const;
-    void move_current_task();
-    void toggle_current_completion();
-    void complete_and_stop_repeating();
-    void bulk_wait_selected();
-    void trash_current_task();
-    void restore_task();
-    void undo_trash();
-    void undo_workspace(bool redo);
-    void refresh_storage_paths();
-    void import_attachment();
-    bool handle_task_drop(const QModelIndex& source, const QModelIndex& target, int position);
-    void open_settings(bool appearance = false);
-    void create_theme_menu(QMenu* appearance);
-    void open_workspace_folder();
-    void show_diagnostics();
-    void rebuild_reminder_schedule();
-    void check_reminders();
-    void show_missed_reminders();
-    void snooze_reminder();
-    void handle_external_change();
-    void schedule_external_scan();
-    void accept_external_scan(WorkspaceSnapshot snapshot, size_t generation);
-    bool show_conflict_dialog();
-    bool metadata_matches_open_task() const;
-    bool has_unsaved_task_edits() const;
-    void schedule_autosave();
-    void autosave_current_task();
-    bool flush_pending_edits();
-    SaveResult commit_current_task();
-    TaskRecord edited_current_task() const;
-    void apply_save_result(const SaveResult& result, bool interactive);
-    void set_workspace_readonly(bool readonly);
-    void update_action_state();
-    void update_history_actions();
-    void update_schedule_summaries();
-    void edit_task_recurrence();
-    void edit_task_reminders();
-    void find_in_context();
-    void rebuild_recent_menu();
-    bool open_workspace_path(const std::filesystem::path& root, bool create_new, const std::string& workspace_name = {}, bool include_tutorial = false);
-    std::string import_pasted_image(const QImage& image);
-    void import_duplicate_from_diagnostics();
-    void quit_application();
-    bool should_hide_to_tray() const;
-    bool mdbase_transfer_in_progress_{false};
-
-    WorkspaceController controller_;
-    TaskTreeView* task_view_{nullptr};
-    QStandardItemModel* task_model_{nullptr};
-    std::unordered_map<std::string, std::string> rendered_rows_;
-    QTabBar* view_tabs_{nullptr};
-    std::vector<OpenViewTab> view_tab_states_;
-    int active_view_index_{0};
-    QLineEdit* filter_edit_{nullptr};
-    QLabel* filter_error_{nullptr};
-    QLabel* outside_view_label_{nullptr};
-    FilterSession filter_session_;
-    ProjectFilterLabels project_filter_labels_;
-    QHBoxLayout* filter_chips_{nullptr};
-    Settings settings_;
-    TaskSort sort_{TaskSort::Manual};
-    QAction* new_task_action_{nullptr};
-    QAction* new_subtask_action_{nullptr};
-    QAction* refresh_action_{nullptr};
-    QAction* open_view_action_{nullptr};
-    QAction* close_view_action_{nullptr};
-    QAction* complete_action_{nullptr};
-    QAction* duplicate_action_{nullptr};
-    QAction* move_action_{nullptr};
-    QAction* trash_action_{nullptr};
-    QAction* save_action_{nullptr};
-    QAction* undo_action_{nullptr};
-    QAction* redo_action_{nullptr};
-    QAction* stop_repeating_action_{nullptr};
-    QAction* show_task_action_{nullptr};
-    QAction* settings_action_{nullptr};
-    QAction* attach_action_{nullptr};
-    QAction* export_mdbase_action_{nullptr};
-    QAction* import_mdbase_action_{nullptr};
-    QAction* bulk_wait_action_{nullptr};
-    QAction* reminders_action_{nullptr};
-    QMenu* bulk_menu_{nullptr};
-    QDate view_date_;
-    QAction* details_action_{nullptr};
-    QAction* list_action_{nullptr};
-    QAction* table_action_{nullptr};
-    QMenu* sort_menu_{nullptr};
-    QMenu* columns_menu_{nullptr};
-    QToolButton* details_menu_button_{nullptr};
-    QToolButton* due_button_{nullptr};
-    QToolButton* tags_button_{nullptr};
-    QWidget* selection_bar_{nullptr};
-    QLabel* selection_count_{nullptr};
-    QLabel* empty_list_label_{nullptr};
-    QLabel* save_feedback_{nullptr};
-    QLabel* subtasks_heading_{nullptr};
-    QLabel* attachments_heading_{nullptr};
-    QListWidget* subtasks_list_{nullptr};
-    QListWidget* attachments_list_{nullptr};
-    bool rebuilding_view_{false};
-    bool applying_settings_{false};
-    bool quitting_{false};
-    bool conflict_dialog_active_{false};
-    std::unique_ptr<ReminderScheduler> reminder_scheduler_;
-    QTimer* reminder_timer_{nullptr};
-    QSystemTrayIcon* tray_icon_{nullptr};
-    QLineEdit* title_edit_{nullptr};
-    QLineEdit* tags_edit_{nullptr};
-    QDate due_date_;
-    QCalendarWidget* due_calendar_{nullptr};
-    QComboBox* status_edit_{nullptr};
-    QComboBox* priority_edit_{nullptr};
-    QLabel* project_value_{nullptr};
-    QLabel* recurrence_value_{nullptr};
-    QLabel* reminders_value_{nullptr};
-    QPushButton* recurrence_button_{nullptr};
-    QPushButton* reminders_button_{nullptr};
-    QStackedWidget* detail_stack_{nullptr};
-    QLabel* empty_detail_label_{nullptr};
-    QSplitter* splitter_{nullptr};
-    QToolBar* primary_toolbar_{nullptr};
-    QWidget* function_keys_{nullptr};
-    MarkdownEditor* markdown_editor_{nullptr};
-    WorkspaceMonitor monitor_;
-    WorkspaceLock workspace_lock_;
-    QTimer* autosave_timer_{nullptr};
-    QMenu* recent_menu_{nullptr};
-    QMenu* theme_menu_{nullptr};
-    std::string current_task_id_;
-    std::string detail_source_hash_;
-    std::string staged_recurrence_yaml_;
-    std::string staged_reminders_yaml_{"[]"};
-    std::string last_reminder_task_id_;
-    bool read_only_{false};
-    bool external_scan_running_{false};
-    bool external_scan_pending_{false};
-    bool onboarding_visible_{false};
-    bool workspace_ready_{false};
-    bool autosave_paused_{false};
-    bool applying_detail_{false};
+struct MainWindowOptions {
+    nuski::EventLoop* loop{nullptr};
+    nuski::window::Window* window{nullptr};
+    nuski::desktop::DbusSession* dbus{nullptr};
+    bool enable_tray{true};
+    std::function<void()> on_quit;
+    std::function<void(std::string_view)> on_title_changed;
+    std::function<void(int, int)> on_resize_requested;
 };
 
-}  // namespace todobench
+class MainWindow final : public nuski::ui::OverlayStack {
+  public:
+    explicit MainWindow(MainWindowOptions options = {});
+    ~MainWindow() override;
+    void attach_context(nuski::ui::UiContext& ctx);
+    void open_workspace(const std::filesystem::path& root);
+    void start_session(const std::filesystem::path& requested = {}, bool safe_start = false);
+    std::string startup_state() const;
+    bool handle_window_close_request();
+    void quit_application();
+    bool should_hide_to_tray() const;
+    void activate_from_ipc(const std::filesystem::path& workspace = {});
+    const WorkspaceController& controller() const noexcept { return controller_; }
+    const Settings& settings() const noexcept { return settings_; }
+    const std::string& current_task_id() const noexcept { return current_task_id_; }
+    bool is_read_only() const noexcept { return read_only_; }
+    TaskTreeView* task_view() const noexcept { return tree_; }
+    MarkdownEditor* markdown_editor() const noexcept { return editor_; }
+    nuski::ui::ActionRegistry& actions() noexcept { return actions_; }
+    bool trigger_action(std::string_view id);
+    void select_task(const std::string& task_id);
+    void set_filter(const std::string& expression);
+    void clear_filter();
+    void set_task_layout(const std::string& layout);
+    void set_details_visible(bool visible);
+    void set_sort(TaskSort sort);
+    void set_theme(const std::string& theme);
+    void set_density(const std::string& density);
+    void set_keyboard_preset(const std::string& preset);
+    bool flush_pending_edits();
+    void handle_external_change();
+    void check_reminders();
+    void show_onboarding(bool new_only = false, const std::string& notice = {});
+    void open_settings(bool appearance = false);
+    void show_reminder_inbox();
+    void show_diagnostics();
+    void export_as_mdbase();
+    void import_from_mdbase();
+    void create_task_with_title(const std::string& title);
+    void create_subtask_with_title(const std::string& title);
+    void toggle_current_completion();
+    void change_current_status(TaskStatus status);
+    void duplicate_current_task();
+    void trash_current_task();
+    void undo_workspace(bool redo = false);
+    void save_current_task();
+    void dispatch_input(const nuski::window::InputEvent&, nuski::ui::UiContext&);
+    bool onKey(const nuski::ui::KeyEvent&, nuski::ui::UiContext&) override;
+
+  private:
+    class MainMenuBar;
+    using Path = std::filesystem::path;
+    using Callback = std::function<void()>;
+    using Menu = nuski::ui::PopupMenu;
+    using Dialog = nuski::ui::ModalDialog;
+    using Box = nuski::ui::FlexBox;
+    using Button = nuski::ui::Button;
+    using Label = nuski::ui::Label;
+    using List = nuski::ui::VirtualList;
+    using Choices = std::vector<List::Item>;
+    using Ids = std::vector<std::string>;
+    using Input = std::function<void(std::string)>;
+    using Populate = std::function<void(Menu&)>;
+    nuski::WeakRef<MainWindow> weak() { return nuski::WeakRef<MainWindow>(*this); }
+    template <class F> auto guarded(F fn) {
+        return [self = weak(), fn = std::move(fn)](auto... args) {
+            self.invoke([&](MainWindow&) { fn(std::move(args)...); });
+        };
+    }
+    template <class T> auto detail_edit(T MainWindow::*field) {
+        return guarded([this, field, task_id = current_task_id_, root = snapshot().root_path](T value) {
+            if (!writable() || task_id != current_task_id_ || root != snapshot().root_path || !current())
+                return;
+            this->*field = std::move(value);
+            update_properties();
+            schedule_save();
+        });
+    }
+
+    const WorkspaceSnapshot& snapshot() const { return controller_.snapshot(); }
+    const TaskRecord* current() const;
+    bool writable() const;
+    void setup_desktop();
+    void stop_services();
+    void activate();
+    void request_redraw();
+    bool load_workspace(const Path&, std::string&, const WorkspaceRecipe* recipe = nullptr);
+    void load_preferences(Settings);
+    void persist_settings();
+    void status(std::string);
+    void create_actions();
+    void add_action(std::string, std::string, Callback, std::string shortcut = {});
+    void bind_keys();
+    void update_actions();
+    void create_layout();
+    void build_tasks(Box&);
+    void wire_tree();
+    void build_detail(Box&);
+    void build_properties(Box&);
+    void build_sections(Box&);
+    void edit_tags();
+    void edit_schedule(bool);
+    void update_properties();
+    void update_sections();
+    void attachment_menu(const Path&, nuski::gfx::RectF);
+    std::string import_image(const nuski::gfx::Image&);
+    void import_attachment();
+    Button& button(Widget&, std::string, std::string, Callback);
+    Button& menu_button(Widget&, std::string, std::string, Populate);
+    void popup(nuski::gfx::RectF, Populate, bool keyboard = false, Button* heading = nullptr);
+    void item(Menu&, std::string, Callback, std::optional<bool> checked = {});
+    void menu_actions(Menu&, std::initializer_list<const char*>);
+    void main_menu(Menu&, const std::string&);
+    void view_menu(Menu&);
+    void tab_menu(Menu&);
+    void tab_item(Menu&, OpenViewTab, bool match_presentation = false);
+    void daily_views(Menu&);
+    void sort_menu(Menu&);
+    void columns_menu(Menu&);
+    void bulk_menu(Menu&);
+    void task_menu(Menu&);
+    void appearance_menu(Menu&);
+    void refresh_view();
+    void update_selection();
+    void update_chips();
+    void update_layout();
+    void update_filter(std::string, bool);
+    void load_task(std::string);
+    void schedule_save();
+    bool commit_edits();
+    TaskRecord draft() const;
+    void show_conflict();
+    void accept_scan(WorkspaceSnapshot, size_t);
+    void scan_finished(WorkspaceSnapshot, size_t, std::string);
+    bool drop_task(std::string, std::string, DropPosition);
+    void record_expansion(const std::string&, bool);
+    OpenViewTab& active();
+    void sync_tab();
+    void restore_tabs();
+    void rebuild_tabs();
+    void switch_tab(size_t);
+    void load_tab(size_t);
+    void close_tab(size_t);
+    size_t find_tab(const OpenViewTab&, bool match_presentation) const;
+    void open_tab(OpenViewTab, bool match_presentation = false);
+    void append_tab(OpenViewTab);
+    static OpenViewTab from_saved(const SavedView&);
+    void new_tab();
+    void saved_view(std::string);
+    void save_view(std::string);
+    void show_current();
+    void present(std::unique_ptr<Dialog>);
+    void message(std::string, std::string);
+    void confirm(std::string, std::string, Callback);
+    void prompt(std::string, std::string, Input);
+    void choose(std::string, Choices, Input);
+    void completed(bool, const std::string&, std::string id = {});
+    void complete(bool);
+    void bulk(std::string, int);
+    void restore_task();
+    std::string creation_project() const;
+    Choices projects(bool archived = false) const;
+    void project_action(std::string);
+    void change_project(std::string, std::string);
+    void choose_workspace();
+    void archive(bool);
+    void run_archive(bool, Path, Path);
+    void transfer(std::unique_ptr<Dialog>);
+    void rebuild_schedule();
+    void persist_reminders();
+    void missed_reminders();
+    bool notify_reminder(const ScheduledReminder&);
+    std::vector<ScheduledReminder> pending_reminders() const;
+    void update_inbox(List&);
+    void reminder_action(const ScheduledReminder&, std::string);
+    std::string zone() const;
+
+    MainWindowOptions options_;
+    nuski::WeakRef<nuski::ui::UiContext> ctx_;
+    nuski::ui::ActionRegistry actions_;
+    WorkspaceController controller_;
+    Settings settings_;
+    WorkspaceMonitor monitor_;
+    WorkspaceLock workspace_lock_;
+    std::unique_ptr<nuski::ThreadPool> pool_;
+    std::unique_ptr<nuski::SerialLane> scans_;
+    std::unique_ptr<nuski::desktop::SystemTrayIcon> tray_icon_;
+    std::unique_ptr<DesktopNotifications> notifications_;
+    ReminderScheduler scheduler_;
+    nuski::EventLoop::TimerId autosave_{}, reminders_{}, inbox_timer_{}, activation_timer_{};
+    Path pending_workspace_;
+    bool read_only_{}, quitting_{}, workspace_ready_{}, onboarding_{}, transfer_active_{};
+    bool scanning_{}, pending_scan_{}, conflict_{}, paused_{}, dirty_{}, loading_{}, rebuilding_{};
+    std::string current_task_id_, tags_, recurrence_, reminder_yaml_;
+    CivilDate due_, today_;
+    FilterSession filter_;
+    ProjectFilterLabels labels_;
+    MainMenuBar* menu_bar_{};
+    nuski::ui::ToolBar* toolbar_{};
+    nuski::ui::StatusBar* status_bar_{};
+    nuski::ui::Splitter* splitter_{};
+    nuski::ui::TabBar* tabs_{};
+    nuski::ui::LineEdit *filter_edit_{}, *title_{};
+    nuski::ui::ComboBox *priority_{}, *status_{};
+    nuski::ui::StackBox* details_{};
+    Box *chips_{}, *selection_{}, *function_keys_{}, *pane_{}, *detail_{};
+    Label *count_{}, *filter_error_{}, *outside_{}, *empty_{}, *empty_detail_{}, *feedback_{},
+        *subtasks_heading_{}, *attachments_heading_{};
+    Button *columns_{}, *details_button_{}, *list_button_{}, *table_button_{}, *project_button_{},
+        *parent_button_{}, *due_button_{}, *tags_button_{}, *repeat_button_{}, *reminder_button_{},
+        *complete_button_{};
+    TaskTreeView* tree_{};
+    MarkdownEditor* editor_{};
+    List *subtasks_{}, *attachments_{};
+};
+} // namespace todobench

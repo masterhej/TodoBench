@@ -10,17 +10,14 @@
 #include "storage/settings_codec.h"
 #include "storage/workspace_scanner.h"
 
-#include <QCryptographicHash>
-#include <QDateTime>
-#include <QDir>
-#include <QFile>
-#include <QJsonArray>
-#include <QJsonDocument>
-#include <QJsonValue>
-#include <QRegularExpression>
-#include <QScopeGuard>
-#include <QTimeZone>
-#include <QUuid>
+#include "domain/time_types.h"
+#include "domain/timezone.h"
+
+#include <charconv>
+#include <cmath>
+#include <nuski/core/crypto.h>
+#include <nuski/core/fs.h>
+#include <nuski/core/unicode_norm.h>
 #include <yaml-cpp/yaml.h>
 
 #include <algorithm>
@@ -36,54 +33,25 @@
 namespace todobench::mdbase_transfer {
 namespace {
 
-QString filesystem_qstring(const std::filesystem::path &path) {
-#ifdef _WIN32
-  return QString::fromStdWString(path.wstring());
-#else
-  const auto bytes = path.u8string();
-  return QString::fromUtf8(reinterpret_cast<const char *>(bytes.data()),
-                           bytes.size());
-#endif
-}
+using nuski::core::JsonValue;
+using Object = JsonValue::Object;
+using Array = JsonValue::Array;
+namespace json = mdbase::json;
 
-std::string portable(const std::filesystem::path &p) {
-  return p.generic_string();
-}
+template<class F> class ScopeGuard {
+public:
+  explicit ScopeGuard(F cleanup) : cleanup_(std::move(cleanup)) {}
+  ScopeGuard(const ScopeGuard &) = delete;
+  ScopeGuard &operator=(const ScopeGuard &) = delete;
+  ~ScopeGuard() { cleanup_(); }
 
-std::string sha256_of_string(const std::string &s) {
-  auto h = QCryptographicHash::hash(QByteArray::fromStdString(s),
-                                    QCryptographicHash::Sha256);
-  return h.toHex().toStdString();
-}
+private:
+  F cleanup_;
+};
 
-std::string to_iso_now() {
-  auto now = QDateTime::currentDateTimeUtc();
-  return now.toString(Qt::ISODateWithMs).toStdString();
-}
+std::string to_iso_now() { return InstantMs::now_utc().format_iso_utc_ms(); }
 
 bool is_valid_uuid_str(const std::string &v) { return is_valid_uuid(v); }
-
-std::string deterministic_uuid(const std::string &seed) {
-  auto hex = sha256_of_string(seed);
-  std::string h = hex.substr(0, 32);
-  std::string uuid = h.substr(0, 8) + "-" + h.substr(8, 4) + "-" +
-                     h.substr(12, 4) + "-" + h.substr(16, 4) + "-" +
-                     h.substr(20, 12);
-  if (uuid.size() == 36) {
-    uuid[14] = '4';
-    char c = uuid[19];
-    int v = 0;
-    if (c >= '0' && c <= '9')
-      v = c - '0';
-    else if (c >= 'a' && c <= 'f')
-      v = 10 + (c - 'a');
-    else if (c >= 'A' && c <= 'F')
-      v = 10 + (c - 'A');
-    const char variant[4] = {'8', '9', 'a', 'b'};
-    uuid[19] = variant[v % 4];
-  }
-  return uuid;
-}
 
 std::string decode_json_pointer_token(const std::string &raw) {
   std::string token;
@@ -120,75 +88,91 @@ std::vector<std::string> split_json_pointer(const std::string &pointer) {
   return tokens;
 }
 
-QJsonValue pointer_step(const QJsonValue &value, const std::string &token) {
-  if (value.isObject()) {
-    const QJsonObject object = value.toObject();
-    const QString key = QString::fromStdString(token);
-    return object.contains(key) ? object.value(key) : QJsonValue::Undefined;
+const JsonValue *pointer_step(const JsonValue &value, const std::string &token) {
+  if (const auto *object = value.getIf<Object>()) {
+    const auto it = object->find(token);
+    return it == object->end() ? nullptr : &it->second;
   }
-  if (!value.isArray())
-    return QJsonValue::Undefined;
-  bool parsed = false;
-  const int index = QString::fromStdString(token).toInt(&parsed);
-  const QJsonArray array = value.toArray();
-  if (!parsed || index < 0 || index >= array.size())
-    return QJsonValue::Undefined;
-  return array.at(index);
+  const auto *array = value.getIf<Array>();
+  if (!array)
+    return nullptr;
+  size_t index{};
+  const auto *end = token.data() + token.size();
+  const auto parsed = std::from_chars(token.data(), end, index);
+  if (parsed.ec != std::errc{} || parsed.ptr != end || index >= array->size())
+    return nullptr;
+  return &(*array)[index];
 }
 
-QJsonValue pointer_extract(const QJsonObject &obj, const std::string &pointer) {
-  if (pointer.empty())
-    return QJsonValue::Undefined;
+// Absence and explicit null are distinct when enumerating observed values.
+std::optional<JsonValue> find_pointer(const Object &obj, const std::string &pointer) {
+  if (!pointer.starts_with('/'))
+    return std::nullopt;
   if (pointer == "/")
-    return obj;
-  if (pointer[0] != '/')
-    return QJsonValue::Undefined;
-  QJsonValue curVal = obj;
-  for (const auto &token : split_json_pointer(pointer)) {
-    curVal = pointer_step(curVal, token);
-    if (curVal.isUndefined())
-      return curVal;
+    return JsonValue(obj);
+  const auto tokens = split_json_pointer(pointer);
+  const auto first = obj.find(tokens.front());
+  if (first == obj.end())
+    return std::nullopt;
+  const auto *value = &first->second;
+  for (size_t i = 1; i < tokens.size(); ++i) {
+    value = pointer_step(*value, tokens[i]);
+    if (!value)
+      return std::nullopt;
   }
-  return curVal;
+  return *value;
 }
 
-std::string json_scalar_key(const QJsonValue &v) {
-  if (v.isString()) {
-    // JSON string serialization with quotes via QJsonDocument
-    QJsonArray a;
-    a.append(v);
-    QJsonDocument d(a);
-    std::string s =
-        d.toJson(QJsonDocument::Compact).toStdString(); // "[\"val\"]"
-    if (s.size() >= 2 && s.front() == '[' && s.back() == ']') {
-      // strip []
-      s = s.substr(1, s.size() - 2);
-      return s;
-    }
-    return "\"" + v.toString().toStdString() + "\"";
+JsonValue pointer_extract(const Object &obj, const std::string &pointer) {
+  return find_pointer(obj, pointer).value_or(JsonValue{});
+}
+
+std::optional<std::int64_t> integral_value(const JsonValue &v) {
+  if (const auto *integer = v.getIf<std::int64_t>())
+    return *integer;
+  const auto *number = v.getIf<double>();
+  if (!number || !(*number >= -0x1p63 && *number < 0x1p63) ||
+      std::trunc(*number) != *number)
+    return std::nullopt;
+  return static_cast<std::int64_t>(*number);
+}
+
+int version_number(const JsonValue &value) {
+  const auto version = integral_value(value);
+  if (!version || !std::in_range<int>(*version))
+    return 1;
+  return static_cast<int>(*version);
+}
+
+void canonicalize_key_numbers(JsonValue &value) {
+  if (auto *items = value.getIf<Array>()) {
+    for (auto &item : *items)
+      canonicalize_key_numbers(item);
+  } else if (auto *fields = value.getIf<Object>()) {
+    for (auto &[key, item] : *fields)
+      canonicalize_key_numbers(item);
+  } else if (value.getIf<double>()) {
+    if (const auto integer = integral_value(value))
+      value = *integer;
   }
-  if (v.isBool())
-    return v.toBool() ? "true" : "false";
-  if (v.isDouble()) {
-    double dv = v.toDouble();
-    long long iv = static_cast<long long>(dv);
-    if (static_cast<double>(iv) == dv)
-      return std::to_string(iv);
-    return std::to_string(dv);
+}
+
+std::string json_scalar_key(const JsonValue &v) {
+  // Mapping keys historically pass all numbers through double, then use
+  // integer spelling for whole numbers and std::to_string for fractions.
+  if (v.getIf<double>() || v.getIf<std::int64_t>()) {
+    const double number = v.getIf<double>() ? *v.getIf<double>()
+                                           : static_cast<double>(*v.getIf<std::int64_t>());
+    if (const auto integer = integral_value(number))
+      return std::to_string(*integer);
+    return std::to_string(number);
   }
-  if (v.isNull())
-    return "null";
-  if (v.isUndefined())
-    return "undefined";
-  if (v.isArray() || v.isObject()) {
-    QJsonDocument d;
-    if (v.isArray())
-      d = QJsonDocument(v.toArray());
-    else
-      d = QJsonDocument(v.toObject());
-    return d.toJson(QJsonDocument::Compact).toStdString();
+  if (v.getIf<Array>() || v.getIf<Object>()) {
+    auto key = v;
+    canonicalize_key_numbers(key);
+    return key.serialize();
   }
-  return "null";
+  return v.serialize();
 }
 
 bool matches_exclude_pattern(const std::string &rel, const std::string &pattern) {
@@ -206,20 +190,19 @@ bool matches_exclude_pattern(const std::string &rel, const std::string &pattern)
   return rel.starts_with(pattern.substr(0, star));
 }
 
-bool is_excluded_by_config(const std::string &rel, const QJsonArray &globs) {
-  return std::any_of(globs.begin(), globs.end(), [&](const QJsonValue &value) {
-    return matches_exclude_pattern(rel, value.toString().toStdString());
+bool is_excluded_by_config(const std::string &rel, const Array &globs) {
+  return std::any_of(globs.begin(), globs.end(), [&](const JsonValue &value) {
+    return matches_exclude_pattern(rel, json::as<std::string>(value));
   });
 }
 
 bool valid_iso_date(const std::string &s, std::string *out_norm = nullptr) {
-  QDate d = QDate::fromString(QString::fromStdString(s), Qt::ISODate);
-  if (d.isValid()) {
-    if (out_norm)
-      *out_norm = d.toString(Qt::ISODate).toStdString();
-    return true;
-  }
-  return false;
+  const auto date = CivilDate::parse_iso_date(s);
+  if (!date.valid())
+    return false;
+  if (out_norm)
+    *out_norm = date.format_iso_date();
+  return true;
 }
 
 bool is_native_status(const std::string &value) {
@@ -234,89 +217,136 @@ bool is_native_priority(const std::string &value) {
   return values.contains(value);
 }
 
-YAML::Node json_to_yaml(const QJsonValue &value) {
-  if (value.isNull() || value.isUndefined())
-    return YAML::Node();
-  if (value.isBool())
-    return YAML::Node(value.toBool());
-  if (value.isDouble())
-    return YAML::Node(value.toDouble());
-  if (value.isString())
-    return YAML::Node(value.toString().toStdString());
-  if (value.isArray()) {
+YAML::Node json_to_yaml(const JsonValue &value) {
+  if (const auto *boolean = value.getIf<bool>())
+    return YAML::Node(*boolean);
+  if (const auto *integer = value.getIf<std::int64_t>())
+    return YAML::Node(*integer);
+  if (const auto *number = value.getIf<double>())
+    return YAML::Node(*number);
+  if (const auto *text = value.getIf<std::string>())
+    return YAML::Node(*text);
+  if (const auto *items = value.getIf<Array>()) {
     YAML::Node array(YAML::NodeType::Sequence);
-    for (const auto &item : value.toArray())
+    for (const auto &item : *items)
       array.push_back(json_to_yaml(item));
     return array;
   }
-  YAML::Node object(YAML::NodeType::Map);
-  const auto source = value.toObject();
-  for (auto it = source.begin(); it != source.end(); ++it) {
-    object[it.key().toStdString()] = json_to_yaml(it.value());
+  if (const auto *fields = value.getIf<Object>()) {
+    YAML::Node object(YAML::NodeType::Map);
+    for (const auto &[key, item] : *fields)
+      object[key] = json_to_yaml(item);
+    return object;
   }
-  return object;
+  return YAML::Node();
 }
 
-std::string json_to_yaml_text(const QJsonValue &value) {
+std::string json_to_yaml_text(const JsonValue &value) {
   return YAML::Dump(json_to_yaml(value));
+}
+
+size_t normalize_zone_suffix(std::string &text) {
+  if (text.ends_with('Z') || text.ends_with('z')) {
+    text.back() = 'Z';
+    return 1;
+  }
+  const auto sign = text.find_first_of("+-", 16);
+  if (sign == std::string::npos)
+    return 0;
+  // The domain parser validates the offset digits and range.
+  const size_t rem = text.size() - sign;
+  if (rem == 3)
+    text += ":00";
+  else if (rem == 5)
+    text.insert(sign + 3, ":");
+  return text.size() - sign;
+}
+
+bool normalize_midnight_24(std::string &text, size_t local_size) {
+  if (local_size < 19 || text.compare(11, 8, "24:00:00") != 0)
+    return false;
+  if (local_size > 19) {
+    if (text[19] != '.' || local_size == 20)
+      return false;
+    if (text.find_first_not_of('0', 20) < local_size)
+      return false;
+  }
+  text.replace(11, 8, "00:00:00");
+  return true;
+}
+
+ZonedDateTime parse_datetime(std::string text, const std::string &timezone) {
+  if (text.size() > 10 && (text[10] == 't' || text[10] == ' '))
+    text[10] = 'T';
+  const size_t suffix = normalize_zone_suffix(text);
+  const bool zoned = suffix != 0;
+  size_t local_size = text.size() - suffix;
+  if (local_size == 16) {
+    text.insert(16, ":00");
+    local_size += 3;
+  }
+  if (local_size > 19 && text[19] == ',')
+    text[19] = '.';
+  const bool rollover = normalize_midnight_24(text, local_size);
+  // Discard only extra fractional digits, never malformed trailing input.
+  if (local_size > 23 && text[19] == '.' &&
+      text.find_first_not_of("0123456789", 20) >= local_size)
+    text.erase(23, local_size - 23);
+  // For a floating time, parse the wall-clock components without consulting
+  // the machine timezone, then interpret them in the collection timezone.
+  if (!zoned)
+    text += 'Z';
+  const auto instant = InstantMs::parse_iso_utc_or_offset(text);
+  if (!instant.valid)
+    return {};
+  if (zoned) {
+    const auto effective = rollover ? instant.add_days(1) : instant;
+    return ZonedDateTime::from_instant(effective, timezone);
+  }
+  const auto civil_date = rollover ? instant.utc_date().add_days(1) : instant.utc_date();
+  return ZonedDateTime::from_civil(civil_date, instant.utc_time(), timezone);
+}
+
+bool valid_timestamp(const std::string &text) {
+  return valid_iso_date(text) || parse_datetime(text, "UTC").valid();
 }
 
 bool try_parse_datetime_to_date(const std::string &s,
                                 const std::string &timezone,
                                 std::string *out_date,
                                 std::string *warn = nullptr) {
-  // Try QDateTime ISO
-  QString qs = QString::fromStdString(s);
-  QDateTime dt = QDateTime::fromString(qs, Qt::ISODate);
-  if (!dt.isValid()) {
-    dt = QDateTime::fromString(qs, Qt::ISODateWithMs);
-  }
-  if (!dt.isValid()) {
-    // Try without timezone assuming UTC
-    // Accept "2026-09-04T10:00:00"
-    QDateTime tmp = QDateTime::fromString(qs, "yyyy-MM-ddThh:mm:ss");
-    if (tmp.isValid())
-      dt = tmp;
-  }
-  if (dt.isValid()) {
-    const QTimeZone source_zone(QByteArray::fromStdString(timezone));
-    const bool has_explicit_zone =
-        qs.endsWith('Z', Qt::CaseInsensitive) ||
-        QRegularExpression(R"([+-]\d\d:\d\d$)").match(qs).hasMatch();
-    const QDate source_date =
-        has_explicit_zone ? dt.toTimeZone(source_zone).date()
-                          : QDateTime(dt.date(), dt.time(), source_zone).date();
-    if (out_date)
-      *out_date = source_date.toString(Qt::ISODate).toStdString();
-    if (warn)
-      *warn = "time-of-day discarded (date-time -> date)";
-    return true;
-  }
-  return false;
+  const auto local = parse_datetime(s, timezone);
+  if (!local.valid())
+    return false;
+  if (out_date)
+    *out_date = local.date.format_iso_date();
+  if (warn)
+    *warn = "time-of-day discarded (date-time -> date)";
+  return true;
 }
 
 } // namespace
 
 // ----- Status/Priority map helpers -----
-std::optional<std::string> StatusValueMap::lookup(const QJsonValue &v) const {
+std::optional<std::string> StatusValueMap::lookup(const JsonValue &v) const {
   auto k = json_scalar_key(v);
   auto it = scalar_to_native.find(k);
   if (it != scalar_to_native.end())
     return it->second;
   return std::nullopt;
 }
-void StatusValueMap::put_for_json_value(const QJsonValue &v,
+void StatusValueMap::put_for_json_value(const JsonValue &v,
                                         const std::string &native) {
   scalar_to_native[json_scalar_key(v)] = native;
 }
-std::optional<std::string> PriorityValueMap::lookup(const QJsonValue &v) const {
+std::optional<std::string> PriorityValueMap::lookup(const JsonValue &v) const {
   auto k = json_scalar_key(v);
   auto it = scalar_to_native.find(k);
   if (it != scalar_to_native.end())
     return it->second;
   return std::nullopt;
 }
-void PriorityValueMap::put_for_json_value(const QJsonValue &v,
+void PriorityValueMap::put_for_json_value(const JsonValue &v,
                                           const std::string &native) {
   scalar_to_native[json_scalar_key(v)] = native;
 }
@@ -358,7 +388,7 @@ std::string snapshot_identity_hash(const TransferSnapshot &snapshot) {
     acc += e;
     acc += "\n";
   }
-  return sha256_of_string(acc);
+  return nuski::core::sha256Hex(acc);
 }
 
 // ---- Inspection ----
@@ -407,12 +437,11 @@ private:
   }
 
   bool open_collection() {
-    QString error;
+    std::string message;
     const auto opened =
-        mdbase::open_collection(snapshot_.frozen_copy_root, handle_, &error);
+        mdbase::open_collection(snapshot_.frozen_copy_root, handle_, &message);
     if (opened.valid)
       return true;
-    const std::string message = error.toStdString();
     result_.diagnostics.push_back(
         {TransferSeverity::Error, "collection_open_failed", message});
     if (message.find("spec") != std::string::npos) {
@@ -422,7 +451,7 @@ private:
     return false;
   }
 
-  static TransferSeverity severity_from_string(const QString &value) {
+  static TransferSeverity severity_from_string(const std::string &value) {
     if (value == "warning")
       return TransferSeverity::Warning;
     if (value == "info")
@@ -430,58 +459,55 @@ private:
     return TransferSeverity::Error;
   }
 
-  void append_json_diagnostics(const QJsonArray &diagnostics) {
+  void append_json_diagnostics(const Array &diagnostics) {
     for (const auto &value : diagnostics) {
-      const QJsonObject diagnostic = value.toObject();
+      const auto &diagnostic = json::as<Object>(value);
       result_.diagnostics.push_back(
-          {severity_from_string(diagnostic.value("severity").toString()),
-           diagnostic.value("code").toString().toStdString(),
-           diagnostic.value("message").toString().toStdString(),
-           diagnostic.value("path").toString().toStdString(),
-           diagnostic.value("field").toString().toStdString()});
+          {severity_from_string(json::get<std::string>(diagnostic, "severity")),
+           json::get<std::string>(diagnostic, "code"),
+           json::get<std::string>(diagnostic, "message"),
+           json::get<std::string>(diagnostic, "path"),
+           json::get<std::string>(diagnostic, "field")});
     }
   }
 
-  void append_bridge_diagnostics(const QList<mdbase::Diagnostic> &diagnostics,
+  void append_bridge_diagnostics(const std::vector<mdbase::Diagnostic> &diagnostics,
                                  TransferSeverity default_severity) {
     for (const auto &diagnostic : diagnostics) {
       const TransferSeverity severity = diagnostic.severity == "warning"
                                             ? TransferSeverity::Warning
                                             : default_severity;
-      result_.diagnostics.push_back({severity, diagnostic.code.toStdString(),
-                                     diagnostic.message.toStdString(),
-                                     diagnostic.path.toStdString(),
-                                     diagnostic.field.toStdString()});
+      result_.diagnostics.push_back({severity, diagnostic.code,
+                                     diagnostic.message,
+                                     diagnostic.path,
+                                     diagnostic.field});
     }
   }
 
   void read_inspection() {
     const auto inspected = handle_.inspect();
-    inspection_json_ = inspected.result;
-    config_valid_ = inspection_json_.value("valid").toBool(false);
-    config_ = inspection_json_.value("config").toObject();
-    type_json_ = inspection_json_.value("types").toArray();
-    append_json_diagnostics(inspection_json_.value("diagnostics").toArray());
+    const auto &inspection_json = inspected.result;
+    config_valid_ = json::get<bool>(inspection_json, "valid");
+    config_ = json::get<Object>(inspection_json, "config");
+    type_json_ = json::get<Array>(inspection_json, "types");
+    append_json_diagnostics(json::get<Array>(inspection_json, "diagnostics"));
     append_bridge_diagnostics(inspected.diagnostics, TransferSeverity::Error);
     result_.config = config_;
   }
 
   void read_config() {
-    settings_ = config_.value("settings").toObject();
-    if (settings_.isEmpty())
+    settings_ = json::get<Object>(config_, "settings");
+    if (settings_.empty())
       settings_ = config_;
-    result_.timezone =
-        settings_.value("timezone").toString("UTC").toStdString();
+    result_.timezone = json::get<std::string>(settings_, "timezone");
     if (result_.timezone.empty())
       result_.timezone = "UTC";
-    result_.id_field = settings_.value("id_field").toString("id").toStdString();
+    result_.id_field = json::get<std::string>(settings_, "id_field");
     if (result_.id_field.empty())
       result_.id_field = "id";
-    result_.spec_version =
-        config_.value("spec_version").toString().toStdString();
+    result_.spec_version = json::get<std::string>(config_, "spec_version");
     if (result_.spec_version.empty()) {
-      result_.spec_version =
-          settings_.value("spec_version").toString().toStdString();
+      result_.spec_version = json::get<std::string>(settings_, "spec_version");
     }
     result_.valid = config_valid_;
     validate_timezone();
@@ -489,7 +515,7 @@ private:
   }
 
   void validate_timezone() {
-    if (QTimeZone(QByteArray::fromStdString(result_.timezone)).isValid())
+    if (is_valid_iana_timezone(result_.timezone))
       return;
     result_.diagnostics.push_back(
         {TransferSeverity::Blocking, "invalid_timezone",
@@ -501,7 +527,7 @@ private:
   void validate_version() {
     if (result_.spec_version.find("0.3.0") != std::string::npos)
       return;
-    if (!config_.isEmpty()) {
+    if (!config_.empty()) {
       result_.diagnostics.push_back(
           {TransferSeverity::Blocking, "unsupported_version",
            "unsupported spec_version: " + result_.spec_version, "mdbase.yaml",
@@ -510,62 +536,56 @@ private:
     result_.valid = false;
   }
 
-  DiscoveredTypeInfo parse_type(const QJsonObject &type) {
+  DiscoveredTypeInfo parse_type(const Object &type) {
     DiscoveredTypeInfo info;
-    info.type_name = type.value("name").toString().toStdString();
+    info.type_name = json::get<std::string>(type, "name");
     if (info.type_name.empty())
-      info.type_name = type.value("type").toString().toStdString();
-    info.definition_path = type.value("path").toString().toStdString();
+      info.type_name = json::get<std::string>(type, "type");
+    info.definition_path = json::get<std::string>(type, "path");
     info.source_path = info.definition_path;
-    info.version = type.value("version").toInt(1);
-    info.raw_frontmatter = type.value("frontmatter").toObject();
-    const QJsonObject collection =
-        info.raw_frontmatter.value("collection").toObject();
-    info.display_name_field = collection.value("display")
-                                  .toObject()
-                                  .value("name_field")
-                                  .toString()
-                                  .toStdString();
+    info.version = version_number(json::member(type, "version"));
+    info.raw_frontmatter = json::get<Object>(type, "frontmatter");
+    const auto &collection =
+        json::get<Object>(info.raw_frontmatter, "collection");
+    info.display_name_field = json::get<std::string>(
+        json::get<Object>(collection, "display"), "name_field");
     if (info.display_name_field.empty()) {
-      info.display_name_field = info.raw_frontmatter.value("display")
-                                    .toObject()
-                                    .value("name_field")
-                                    .toString()
-                                    .toStdString();
+      info.display_name_field = json::get<std::string>(
+          json::get<Object>(info.raw_frontmatter, "display"), "name_field");
     }
-    const QJsonObject links = collection.value("links").toObject();
+    const auto &links = json::get<Object>(collection, "links");
     for (auto it = links.begin(); it != links.end(); ++it) {
-      info.link_fields.push_back(it.key().toStdString());
+      info.link_fields.push_back(it->first);
     }
-    info.has_unique_triple = !collection.value("unique").toArray().isEmpty();
+    info.has_unique_triple = !json::get<Array>(collection, "unique").empty();
     record_own_profile(info.raw_frontmatter);
     return info;
   }
 
-  void record_own_profile(const QJsonObject &frontmatter) {
-    const QJsonObject extension = frontmatter.value("x-todobench").toObject();
-    if (extension.value("profile").toString() != "todobench-export")
+  void record_own_profile(const Object &frontmatter) {
+    const auto &extension = json::get<Object>(frontmatter, "x-todobench");
+    if (json::get<std::string>(extension, "profile") != "todobench-export")
       return;
     result_.is_own_profile = true;
-    result_.own_profile_version = extension.value("profile_version").toInt(1);
+    result_.own_profile_version = version_number(json::member(extension, "profile_version"));
   }
 
   void read_types() {
     for (const auto &value : type_json_) {
-      result_.types.push_back(parse_type(value.toObject()));
+      result_.types.push_back(parse_type(json::as<Object>(value)));
     }
   }
 
   void read_discovery_settings() {
-    exclude_globs_ = settings_.value("exclude").toArray();
-    if (exclude_globs_.isEmpty())
-      exclude_globs_ = config_.value("exclude").toArray();
-    const QJsonArray extensions =
-        settings_.value("record_extensions").toArray().isEmpty()
-            ? config_.value("record_extensions").toArray()
-            : settings_.value("record_extensions").toArray();
+    exclude_globs_ = json::get<Array>(settings_, "exclude");
+    if (exclude_globs_.empty())
+      exclude_globs_ = json::get<Array>(config_, "exclude");
+    const auto &extensions =
+        json::get<Array>(settings_, "record_extensions").empty()
+            ? json::get<Array>(config_, "record_extensions")
+            : json::get<Array>(settings_, "record_extensions");
     for (const auto &value : extensions) {
-      std::string extension = value.toString().toStdString();
+      std::string extension = json::as<std::string>(value);
       if (extension.starts_with('.'))
         extension.erase(0, 1);
       if (!extension.empty())
@@ -573,8 +593,8 @@ private:
     }
     if (allowed_extensions_.empty())
       allowed_extensions_.insert("md");
-    types_folder_ =
-        settings_.value("types_folder").toString("_types").toStdString();
+    const auto *folder = json::member(settings_, "types_folder").getIf<std::string>();
+    types_folder_ = folder ? *folder : "_types";
     while (types_folder_.ends_with('/'))
       types_folder_.pop_back();
   }
@@ -593,8 +613,8 @@ private:
   }
 
   std::vector<std::string> get_types(const std::string &relative) {
-    QJsonObject input;
-    input["path"] = QString::fromStdString(relative);
+    Object input;
+    input["path"] = relative;
     const auto response = handle_.get_types(input);
     std::vector<std::string> matched;
     if (!response.valid) {
@@ -602,11 +622,11 @@ private:
                                 TransferSeverity::Warning);
       return matched;
     }
-    for (const auto &value : response.result.value("types").toArray()) {
+    for (const auto &value : json::get<Array>(response.result, "types")) {
       matched.push_back(
-          value.isString()
-              ? value.toString().toStdString()
-              : value.toObject().value("name").toString().toStdString());
+          value.getIf<std::string>()
+              ? json::as<std::string>(value)
+              : json::get<std::string>(json::as<Object>(value), "name"));
     }
     return matched;
   }
@@ -689,11 +709,10 @@ private:
   TransferCancellation *cancellation_;
   CollectionInspection result_;
   mdbase::CollectionHandle handle_;
-  QJsonObject inspection_json_;
-  QJsonObject config_;
-  QJsonObject settings_;
-  QJsonArray type_json_;
-  QJsonArray exclude_globs_;
+  Object config_;
+  Object settings_;
+  Array type_json_;
+  Array exclude_globs_;
   std::unordered_set<std::string> allowed_extensions_;
   std::unordered_map<std::string, std::vector<std::string>> memberships_;
   std::string types_folder_{"_types"};
@@ -755,21 +774,19 @@ ImportMapping make_own_profile_mapping(const CollectionInspection &inspection) {
 
   // maps for status/priority exact
   for (auto v : {"todo", "in_progress", "waiting", "done", "cancelled"}) {
-    QJsonValue qv(QString::fromStdString(v));
-    mp.status_map.put_for_json_value(qv, v);
+    mp.status_map.put_for_json_value(v, v);
   }
   for (auto v : {"none", "low", "normal", "high", "urgent"}) {
-    QJsonValue qv(QString::fromStdString(v));
-    mp.priority_map.put_for_json_value(qv, v);
+    mp.priority_map.put_for_json_value(v, v);
   }
 
   return mp;
 }
 
-std::vector<QJsonValue> observed_field_values(
+std::vector<JsonValue> observed_field_values(
     const CollectionInspection &inspection, const TransferSnapshot &snapshot,
     const std::string &type_name, const std::string &json_pointer) {
-  std::vector<QJsonValue> out;
+  std::vector<JsonValue> out;
   std::unordered_set<std::string> seen;
   auto it = inspection.type_to_paths.find(type_name);
   std::vector<std::string> paths;
@@ -781,26 +798,25 @@ std::vector<QJsonValue> observed_field_values(
     return out;
 
   todobench::mdbase::CollectionHandle h;
-  QString err;
+  std::string err;
   auto openRes =
       todobench::mdbase::open_collection(snapshot.frozen_copy_root, h, &err);
   if (!openRes.valid)
     return out;
   for (auto &rel : paths) {
-    QJsonObject in;
-    in["path"] = QString::fromStdString(rel);
+    Object in;
+    in["path"] = rel;
     auto r = h.read(in);
     if (!r.valid)
       continue;
-    QJsonObject eff = r.result.value("effective_frontmatter").toObject();
-    if (eff.isEmpty())
-      eff = r.result.value("frontmatter").toObject();
-    QJsonValue v = pointer_extract(eff, json_pointer);
-    if (v.isUndefined())
+    const auto &effective = json::get<Object>(r.result, "effective_frontmatter");
+    const auto &fields = effective.empty() ? json::get<Object>(r.result, "frontmatter")
+                                           : effective;
+    auto value = find_pointer(fields, json_pointer);
+    if (!value)
       continue;
-    std::string key = json_scalar_key(v);
-    if (seen.insert(key).second)
-      out.push_back(v);
+    if (seen.insert(json_scalar_key(*value)).second)
+      out.push_back(std::move(*value));
     if (out.size() > 100)
       break;
   }
@@ -809,9 +825,27 @@ std::vector<QJsonValue> observed_field_values(
 
 // ----- Preview builder -----
 namespace {
-bool missing_or_blank(const QJsonValue &value) {
-  return value.isUndefined() || value.isNull() ||
-         (value.isString() && value.toString().trimmed().isEmpty());
+bool missing_or_blank(const JsonValue &value) {
+  if (value.type() == JsonValue::Type::Null)
+    return true;
+  const auto *text = value.getIf<std::string>();
+  if (!text)
+    return false;
+  // Compatibility normalization folds most Unicode spaces to ASCII space.
+  const auto normalized = nuski::core::normalizeNfkc(*text);
+  std::string_view rest = normalized;
+  while (!rest.empty()) {
+    if (rest.starts_with("\xc2\x85"))
+      rest.remove_prefix(2);
+    else if (rest.starts_with("\xe1\x9a\x80") || rest.starts_with("\xe2\x80\xa8") ||
+             rest.starts_with("\xe2\x80\xa9"))
+      rest.remove_prefix(3);
+    else if (std::string_view(" \t\n\r\v\f").find(rest.front()) != std::string_view::npos)
+      rest.remove_prefix(1);
+    else
+      return false;
+  }
+  return true;
 }
 
 std::string mapping_kind(const TypeMapping *mapping,
@@ -825,12 +859,11 @@ class PreviewBuilder {
   struct Interim {
     std::string path;
     std::vector<std::string> source_types;
-    QJsonObject persisted;
-    QJsonObject effective;
+    Object persisted;
+    Object effective;
     std::string body;
     std::string effective_id_str; // string value of id field (empty if missing
                                   // or non-string)
-    QJsonValue effective_id_val;
     bool id_is_string{false};
     std::string dest_kind; // "task" or "project"
   };
@@ -887,13 +920,13 @@ public:
 
     interims.reserve(selectedPaths.size());
 
-    QString openErr;
+    std::string openErr;
     auto openRes = todobench::mdbase::open_collection(snapshot.frozen_copy_root,
                                                       handle, &openErr);
     if (!openRes.valid) {
       preview.blocking_errors.push_back({TransferSeverity::Blocking,
                                          "collection_open_failed",
-                                         openErr.toStdString()});
+                                         openErr});
       return preview;
     }
 
@@ -924,16 +957,8 @@ private:
     {
       std::string pointer = tm ? tm->title_field.json_pointer : "";
       bool isSet = tm ? tm->title_field.is_set : false;
-      QJsonValue v;
-      if (isSet && !pointer.empty()) {
-        v = pointer_extract(it.effective, pointer);
-      } else {
-        v = QJsonValue::Undefined;
-      }
-      std::string fallbackStem;
-      // compute stem
-      std::filesystem::path p(it.path);
-      fallbackStem = p.stem().string();
+      const auto v = isSet ? pointer_extract(it.effective, pointer) : JsonValue{};
+      const auto fallbackStem = detail::path_utf8(detail::from_utf8(it.path).stem());
 
       bool isMissing = missing_or_blank(v);
       if (isMissing) {
@@ -954,19 +979,14 @@ private:
           preview.blocking_errors.push_back(rec.issues.back());
           rec.native_title = fallbackStem; // show preview still
         }
-      } else if (!v.isString()) {
+      } else if (!v.getIf<std::string>()) {
         rec.blocked = true;
         rec.issues.push_back({TransferSeverity::Blocking, "title_not_string",
                               "title field must be a string", it.path, pointer,
                               rec.native_id});
         preview.blocking_errors.push_back(rec.issues.back());
-        rec.native_title = v.toString().toStdString();
       } else {
-        rec.native_title = v.toString().toStdString();
-        if (rec.native_title.empty()) {
-          // empty string case already handled as missing but here string empty
-          // again
-        }
+        rec.native_title = json::as<std::string>(v);
       }
     }
   }
@@ -976,12 +996,8 @@ private:
     {
       std::string pointer = tm ? tm->status_field.json_pointer : "";
       bool isSet = tm ? tm->status_field.is_set : false;
-      QJsonValue v;
-      if (isSet && !pointer.empty())
-        v = pointer_extract(it.effective, pointer);
-      else
-        v = QJsonValue::Undefined;
-      bool isMissing = v.isUndefined() || v.isNull();
+      const auto v = isSet ? pointer_extract(it.effective, pointer) : JsonValue{};
+      bool isMissing = v.type() == JsonValue::Type::Null;
       if (isMissing) {
         rec.native_status_native = "todo";
         rec.fallback_notes.push_back("status defaulted to todo (missing/null)");
@@ -1015,12 +1031,8 @@ private:
     {
       std::string pointer = tm ? tm->priority_field.json_pointer : "";
       bool isSet = tm ? tm->priority_field.is_set : false;
-      QJsonValue v;
-      if (isSet && !pointer.empty())
-        v = pointer_extract(it.effective, pointer);
-      else
-        v = QJsonValue::Undefined;
-      bool isMissing = v.isUndefined() || v.isNull();
+      const auto v = isSet ? pointer_extract(it.effective, pointer) : JsonValue{};
+      bool isMissing = v.type() == JsonValue::Type::Null;
       if (isMissing) {
         rec.native_priority_native = "normal";
         rec.fallback_notes.push_back("priority defaulted to normal");
@@ -1051,25 +1063,21 @@ private:
     {
       std::string pointer = tm ? tm->tags_field.json_pointer : "";
       bool isSet = tm ? tm->tags_field.is_set : false;
-      QJsonValue v;
-      if (isSet && !pointer.empty())
-        v = pointer_extract(it.effective, pointer);
-      else
-        v = QJsonValue::Undefined;
-      if (v.isUndefined() || v.isNull()) {
+      const auto v = isSet ? pointer_extract(it.effective, pointer) : JsonValue{};
+      if (v.type() == JsonValue::Type::Null) {
         rec.native_tags = {};
-      } else if (v.isString()) {
-        rec.native_tags = {v.toString().toStdString()};
-      } else if (v.isArray()) {
-        QJsonArray arr = v.toArray();
+      } else if (v.getIf<std::string>()) {
+        rec.native_tags = {json::as<std::string>(v)};
+      } else if (v.getIf<Array>()) {
+        const auto &arr = json::as<Array>(v);
         std::vector<std::string> tags;
         bool bad = false;
-        for (auto e : arr) {
-          if (!e.isString()) {
+        for (const auto &e : arr) {
+          if (!e.getIf<std::string>()) {
             bad = true;
             break;
           }
-          tags.push_back(e.toString().toStdString());
+          tags.push_back(json::as<std::string>(e));
         }
         if (bad) {
           rec.blocked = true;
@@ -1093,15 +1101,11 @@ private:
     {
       std::string pointer = tm ? tm->due_field.json_pointer : "";
       bool isSet = tm ? tm->due_field.is_set : false;
-      QJsonValue v;
-      if (isSet && !pointer.empty())
-        v = pointer_extract(it.effective, pointer);
-      else
-        v = QJsonValue::Undefined;
-      if (v.isUndefined() || v.isNull()) {
+      const auto v = isSet ? pointer_extract(it.effective, pointer) : JsonValue{};
+      if (v.type() == JsonValue::Type::Null) {
         rec.native_due_iso = std::nullopt;
-      } else if (v.isString()) {
-        std::string s = v.toString().toStdString();
+      } else if (v.getIf<std::string>()) {
+        std::string s = json::as<std::string>(v);
         std::string norm;
         if (valid_iso_date(s, &norm)) {
           rec.native_due_iso = norm;
@@ -1144,24 +1148,15 @@ private:
               " fallback to import time");
           return;
         }
-        QJsonValue v = pointer_extract(it.effective, sel.json_pointer);
-        if (v.isUndefined() || v.isNull()) {
+        JsonValue v = pointer_extract(it.effective, sel.json_pointer);
+        if (v.type() == JsonValue::Type::Null) {
           out = importNow;
           rec.fallback_notes.push_back(
               std::string(isCreated ? "created" : "updated") +
               " fallback to import time (missing)");
-        } else if (v.isString()) {
-          std::string s = v.toString().toStdString();
-          // Minimal validation: check ISO parse attempt but accept any valid
-          // ISO-ish? For now accept if contains digits and - ; otherwise block?
-          // Spec says do not reinterpret arbitrary strings as dates. We'll
-          // require ISO date/datetime validity.
-          QDateTime dt =
-              QDateTime::fromString(QString::fromStdString(s), Qt::ISODate);
-          QDateTime dt2 = QDateTime::fromString(QString::fromStdString(s),
-                                                Qt::ISODateWithMs);
-          QDate d = QDate::fromString(QString::fromStdString(s), Qt::ISODate);
-          if (dt.isValid() || dt2.isValid() || d.isValid()) {
+        } else if (v.getIf<std::string>()) {
+          std::string s = json::as<std::string>(v);
+          if (valid_timestamp(s)) {
             out = s;
           } else {
             rec.blocked = true;
@@ -1200,37 +1195,19 @@ private:
   }
   void map_order(const Interim &it, PreviewRecord &rec, const TypeMapping *tm,
                  size_t idx) {
-    // ---- order ----
-    {
-      std::string pointer = tm ? tm->order_field.json_pointer : "";
-      bool isSet = tm ? tm->order_field.is_set : false;
-      if (isSet && !pointer.empty()) {
-        QJsonValue v = pointer_extract(it.effective, pointer);
-        if (v.isUndefined() || v.isNull()) {
-          rec.native_order = static_cast<long long>((idx + 1) * 1024);
-        } else if (v.isDouble()) {
-          double d = v.toDouble();
-          long long iv = static_cast<long long>(d);
-          if (static_cast<double>(iv) == d) {
-            rec.native_order = iv;
-          } else {
-            rec.blocked = true;
-            rec.issues.push_back({TransferSeverity::Blocking,
-                                  "order_not_integer", "order must be integer",
-                                  it.path, pointer, rec.native_id});
-            preview.blocking_errors.push_back(rec.issues.back());
-          }
-        } else {
-          rec.blocked = true;
-          rec.issues.push_back({TransferSeverity::Blocking,
-                                "order_invalid_shape", "order must be integer",
-                                it.path, pointer, rec.native_id});
-          preview.blocking_errors.push_back(rec.issues.back());
-        }
-      } else {
-        rec.native_order = static_cast<long long>((idx + 1) * 1024);
-      }
+    rec.native_order = static_cast<long long>((idx + 1) * 1024);
+    if (!tm || !tm->order_field.is_set)
+      return;
+    const auto &pointer = tm->order_field.json_pointer;
+    const auto value = pointer_extract(it.effective, pointer);
+    if (value.type() == JsonValue::Type::Null)
+      return;
+    if (const auto order = integral_value(value)) {
+      rec.native_order = *order;
+      return;
     }
+    const auto code = value.getIf<double>() ? "order_not_integer" : "order_invalid_shape";
+    add_blocking_issue(rec, code, "order must be integer", it, pointer);
   }
   void map_archived(const Interim &it, PreviewRecord &rec,
                     const TypeMapping *tm) {
@@ -1239,11 +1216,11 @@ private:
       std::string pointer = tm ? tm->archived_field.json_pointer : "";
       bool isSet = tm ? tm->archived_field.is_set : false;
       if (isSet && !pointer.empty()) {
-        QJsonValue v = pointer_extract(it.effective, pointer);
-        if (v.isUndefined() || v.isNull()) {
+        JsonValue v = pointer_extract(it.effective, pointer);
+        if (v.type() == JsonValue::Type::Null) {
           rec.native_archived = false;
-        } else if (v.isBool()) {
-          rec.native_archived = v.toBool();
+        } else if (v.getIf<bool>()) {
+          rec.native_archived = json::as<bool>(v);
         } else {
           // For foreign, only boolean allowed else default false? Spec says for
           // foreign only map explicit boolean field; default false. So non-bool
@@ -1273,15 +1250,12 @@ private:
       // inactive source metadata.
       if (tm && tm->recurrence_field.is_set &&
           !tm->recurrence_field.json_pointer.empty()) {
-        QJsonValue v =
+        JsonValue v =
             pointer_extract(it.effective, tm->recurrence_field.json_pointer);
-        if (!v.isUndefined() && !v.isNull()) {
-          // We'll validate later via schedule_validation; for preview, just
-          // keep note if invalid shape Assume own-profile recurrence yaml valid
-        } else {
+        if (v.type() == JsonValue::Type::Null) {
           rec.inactive_notes.push_back("recurrence absent");
         }
-      } else if (!it.effective.isEmpty()) {
+      } else if (!it.effective.empty()) {
         // Foreign: schedule values not mapped => inactive
         if (it.persisted.contains("recurrence") ||
             it.persisted.contains("reminders") ||
@@ -1400,8 +1374,8 @@ private:
     else
       itm.source_types = {};
 
-    QJsonObject in;
-    in["path"] = QString::fromStdString(rel);
+    Object in;
+    in["path"] = rel;
     auto r = handle.read(in);
     if (!r.valid) {
       preview.blocking_errors.push_back(
@@ -1410,20 +1384,18 @@ private:
       for (const auto &diagnostic : r.diagnostics) {
         preview.blocking_errors.push_back(
             {TransferSeverity::Blocking,
-             diagnostic.code.isEmpty() ? "record_validation_failed"
-                                       : diagnostic.code.toStdString(),
-             diagnostic.message.toStdString(), rel,
-             diagnostic.field.toStdString()});
+             diagnostic.code.empty() ? "record_validation_failed"
+                                       : diagnostic.code,
+             diagnostic.message, rel,
+             diagnostic.field});
       }
       return;
     }
-    QJsonObject front = r.result.value("frontmatter").toObject();
-    QJsonObject eff = r.result.value("effective_frontmatter").toObject();
-    if (eff.isEmpty())
-      eff = front;
-    itm.persisted = front;
-    itm.effective = eff;
-    itm.body = r.result.value("body").toString().toStdString();
+    itm.persisted = json::get<Object>(r.result, "frontmatter");
+    itm.effective = json::get<Object>(r.result, "effective_frontmatter");
+    if (itm.effective.empty())
+      itm.effective = itm.persisted;
+    itm.body = json::get<std::string>(r.result, "body");
     // Determine dest kind: Use primary type's as_task flag. If multiple
     // selected types, choose first sorted; but also need to detect as_task
     // mismatch elsewhere (will block later)
@@ -1616,8 +1588,8 @@ private:
                        });
   }
 
-  static std::string normalized_link_target(const QJsonValue &resolved) {
-    std::string target = resolved.toString().toStdString();
+  static std::string normalized_link_target(const JsonValue &resolved) {
+    std::string target = json::as<std::string>(resolved);
     if (target.starts_with('/'))
       target.erase(0, 1);
     return target;
@@ -1626,7 +1598,7 @@ private:
   void assign_project_link_target(const Interim &interim,
                                   PreviewRecord &record,
                                   const TypeMapping &mapping,
-                                  const QJsonValue &resolved) {
+                                  const JsonValue &resolved) {
     const std::string target = normalized_link_target(resolved);
     const auto selected = pathToNative.find(target);
     if (selected == pathToNative.end()) {
@@ -1646,24 +1618,24 @@ private:
 
   void map_project_link(const Interim &it, PreviewRecord &rec,
                         const TypeMapping *tm) {
-    const QJsonValue v =
+    const JsonValue v =
         pointer_extract(it.effective, tm->project_field.json_pointer);
     if (missing_or_blank(v)) {
       rec.native_project_choice = "";
       return;
     }
-    if (!v.isString()) {
+    if (!v.getIf<std::string>()) {
       add_blocking_issue(rec, "project_link_not_string",
                          "project link field must be string", it,
                          tm->project_field.json_pointer);
       return;
     }
-    const std::string link = v.toString().toStdString();
-    QJsonObject query;
-    query["path"] = QString::fromStdString(it.path);
-    query["link"] = QString::fromStdString(link);
-    const QJsonObject resolved = handle.resolve_link(query).result;
-    if (resolved.value("external").toBool(false)) {
+    const std::string link = json::as<std::string>(v);
+    Object query;
+    query["path"] = it.path;
+    query["link"] = link;
+    const Object resolved = handle.resolve_link(query).result;
+    if (json::get<bool>(resolved, "external")) {
       rec.native_project_choice.clear();
       preview.warnings.emplace_back(
           TransferSeverity::Warning, "external_project_link",
@@ -1671,8 +1643,8 @@ private:
           tm->project_field.json_pointer, rec.native_id);
       return;
     }
-    const QJsonValue target = resolved.value("resolved");
-    if (target.isNull() || target.toString().isEmpty()) {
+    const JsonValue target = json::member(resolved, "resolved");
+    if (json::as<std::string>(target).empty()) {
       add_blocking_issue(rec, "project_link_unresolved",
                          "project link does not resolve: " + link, it,
                          tm->project_field.json_pointer);
@@ -1682,13 +1654,13 @@ private:
   }
   void map_project_id_ref(const Interim &it, PreviewRecord &rec,
                           const TypeMapping *tm) {
-    QJsonValue v =
+    JsonValue v =
         pointer_extract(it.effective, tm->project_field.json_pointer);
-    if (v.isUndefined() || v.isNull()) {
+    if (v.type() == JsonValue::Type::Null) {
       rec.native_project_choice = "";
     } else {
       std::string idStr =
-          v.isString() ? v.toString().toStdString() : json_scalar_key(v);
+          v.getIf<std::string>() ? json::as<std::string>(v) : json_scalar_key(v);
       // Lookup via idValueToNative for kind project
       auto kit = idValueToNative.find("project");
       if (kit != idValueToNative.end()) {
@@ -1727,12 +1699,12 @@ private:
   }
   void map_project_string_label(const Interim &it, PreviewRecord &rec,
                                 const TypeMapping *tm) {
-    QJsonValue v =
+    JsonValue v =
         pointer_extract(it.effective, tm->project_field.json_pointer);
     if (missing_or_blank(v)) {
       rec.native_project_choice = "";
-    } else if (v.isString()) {
-      std::string label = v.toString().toStdString();
+    } else if (v.getIf<std::string>()) {
+      std::string label = json::as<std::string>(v);
       // Need to map distinct label to generated project native id (create
       // placeholder) For preview, we will generate placeholder project for
       // label if not exists For now store label string itself; graph step will
@@ -1753,24 +1725,24 @@ private:
   }
   void map_parent_link(const Interim &it, PreviewRecord &rec,
                        const TypeMapping *tm) {
-    const QJsonValue v =
+    const JsonValue v =
         pointer_extract(it.effective, tm->parent_field.json_pointer);
     if (missing_or_blank(v)) {
       rec.native_parent_choice = "";
       return;
     }
-    if (!v.isString()) {
+    if (!v.getIf<std::string>()) {
       add_blocking_issue(rec, "parent_link_not_string",
                          "parent link must be string", it,
                          tm->parent_field.json_pointer);
       return;
     }
-    const std::string link = v.toString().toStdString();
-    QJsonObject query;
-    query["path"] = QString::fromStdString(it.path);
-    query["link"] = QString::fromStdString(link);
-    const QJsonObject resolved = handle.resolve_link(query).result;
-    if (resolved.value("external").toBool(false)) {
+    const std::string link = json::as<std::string>(v);
+    Object query;
+    query["path"] = it.path;
+    query["link"] = link;
+    const Object resolved = handle.resolve_link(query).result;
+    if (json::get<bool>(resolved, "external")) {
       preview.warnings.emplace_back(
           TransferSeverity::Warning, "external_parent_link",
           "parent link is external", it.path, tm->parent_field.json_pointer,
@@ -1778,8 +1750,8 @@ private:
       rec.native_parent_choice.clear();
       return;
     }
-    const QJsonValue targetValue = resolved.value("resolved");
-    if (targetValue.isNull() || targetValue.toString().isEmpty()) {
+    const JsonValue targetValue = json::member(resolved, "resolved");
+    if (json::as<std::string>(targetValue).empty()) {
       add_blocking_issue(rec, "parent_link_unresolved",
                          "parent link does not resolve: " + link, it,
                          tm->parent_field.json_pointer);
@@ -1803,12 +1775,12 @@ private:
   }
   void map_parent_id_ref(const Interim &it, PreviewRecord &rec,
                          const TypeMapping *tm) {
-    QJsonValue v = pointer_extract(it.effective, tm->parent_field.json_pointer);
-    if (v.isUndefined() || v.isNull()) {
+    JsonValue v = pointer_extract(it.effective, tm->parent_field.json_pointer);
+    if (v.type() == JsonValue::Type::Null) {
       rec.native_parent_choice = "";
     } else {
       std::string idStr =
-          v.isString() ? v.toString().toStdString() : json_scalar_key(v);
+          v.getIf<std::string>() ? json::as<std::string>(v) : json_scalar_key(v);
       std::string kind = it.dest_kind;
       auto kit = idValueToNative.find(kind);
       if (kit != idValueToNative.end()) {
@@ -1840,6 +1812,15 @@ private:
       }
     }
   }
+  static std::string title_key(const Object &fields, const std::string &pointer) {
+    const auto value = find_pointer(fields, pointer);
+    if (!value)
+      return "undefined";
+    if (const auto *text = value->getIf<std::string>())
+      return *text;
+    return json_scalar_key(*value);
+  }
+
   void check_type_equivalence(const Interim &it, PreviewRecord &rec,
                               const TypeMapping *tm) {
     // Check as_task consistency
@@ -1871,10 +1852,7 @@ private:
         const TypeMapping *otm = mapping.find_type(tn);
         if (!otm || !otm->title_field.is_set)
           continue;
-        QJsonValue v =
-            pointer_extract(it.effective, otm->title_field.json_pointer);
-        std::string t =
-            v.isString() ? v.toString().toStdString() : json_scalar_key(v);
+        const auto t = title_key(it.effective, otm->title_field.json_pointer);
         if (!firstHas) {
           firstTitle = t;
           firstHas = true;
@@ -1892,18 +1870,13 @@ private:
   }
   void map_completed(const Interim &it, PreviewRecord &rec,
                      const TypeMapping *tm) {
-    QJsonValue vc =
+    JsonValue vc =
         pointer_extract(it.effective, tm->completed_field.json_pointer);
-    if (vc.isUndefined() || vc.isNull()) {
+    if (vc.type() == JsonValue::Type::Null) {
       rec.native_completed_iso = std::nullopt;
-    } else if (vc.isString()) {
-      std::string s = vc.toString().toStdString();
-      QDateTime dt =
-          QDateTime::fromString(QString::fromStdString(s), Qt::ISODate);
-      QDateTime dt2 =
-          QDateTime::fromString(QString::fromStdString(s), Qt::ISODateWithMs);
-      QDate d = QDate::fromString(QString::fromStdString(s), Qt::ISODate);
-      if (dt.isValid() || dt2.isValid() || d.isValid()) {
+    } else if (vc.getIf<std::string>()) {
+      std::string s = json::as<std::string>(vc);
+      if (valid_timestamp(s)) {
         if (rec.native_status_native == "done" ||
             rec.native_status_native == "cancelled") {
           rec.native_completed_iso = s;
@@ -1939,19 +1912,16 @@ private:
       else
         idPointer = "/" + inspection.id_field;
     }
-    QJsonValue idVal = pointer_extract(itm.effective, idPointer);
-    if (idVal.isString()) {
-      itm.effective_id_str = idVal.toString().toStdString();
-      itm.effective_id_val = idVal;
+    JsonValue idVal = pointer_extract(itm.effective, idPointer);
+    if (idVal.getIf<std::string>()) {
+      itm.effective_id_str = json::as<std::string>(idVal);
       itm.id_is_string = true;
-    } else if (!idVal.isUndefined() && !idVal.isNull()) {
+    } else if (idVal.type() != JsonValue::Type::Null) {
       // Non-string id (numeric etc): convert to string for map key via scalar
       itm.effective_id_str = json_scalar_key(idVal);
-      itm.effective_id_val = idVal;
       itm.id_is_string = false;
     } else {
       itm.effective_id_str = "";
-      itm.effective_id_val = QJsonValue::Undefined;
     }
   }
   const TransferSnapshot &snapshot;
@@ -2002,12 +1972,10 @@ public:
     try {
       validate_input();
       create_staging();
-      const auto staged_cleanup_guard =
-          qScopeGuard([this] { cleanup_staged(); });
+      const ScopeGuard staged_cleanup_guard([this] { cleanup_staged(); });
 
       if (progress)
         if (!progress("validate", 0, preview.records.size())) {
-          cleanup_staged();
           result.error = "cancelled";
           result.cancelled = true;
           result.outcome = TransferOutcome::Cancelled;
@@ -2030,7 +1998,6 @@ public:
       enforce_output_limits();
       validate_native_output();
       if (cancellation && cancellation->is_cancelled()) {
-        cleanup_staged();
         result.error = "cancelled";
         result.cancelled = true;
         result.outcome = TransferOutcome::Cancelled;
@@ -2041,7 +2008,6 @@ public:
       {
         std::vector<TransferDiagnostic> diags;
         if (!snapshot_unchanged(snapshot, &diags)) {
-          cleanup_staged();
           result.error = "source_changed";
           result.diagnostics = diags;
           result.diagnostics.push_back({TransferSeverity::Error,
@@ -2054,7 +2020,6 @@ public:
       auto pub = publish_staged(staged, std::filesystem::absolute(destAbs),
                                 &snapshot, cancellation);
       if (!pub.ok) {
-        cleanup_staged();
         if (pub.error == "cancelled") {
           result.cancelled = true;
           result.outcome = TransferOutcome::Cancelled;
@@ -2177,7 +2142,6 @@ private:
       mdReq.cancellation = cancellation;
       markdown_result = rewrite_markdown_links(mdReq);
       if (!markdown_result.ok) {
-        cleanup_staged();
         for (auto &d : markdown_result.diagnostics)
           result.diagnostics.push_back(d);
         result.error = "markdown_rewrite_failed";
@@ -2246,24 +2210,22 @@ private:
   void retain_source() {
     // Import provenance retention: copy source snapshot to
     // .todobench/imports/<import-id>/source
-    importId = QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString();
+    importId = nuski::core::uuidV4();
     provenanceRoot = staged / ".todobench" / "imports" / importId;
     sourceRetain = provenanceRoot / "source";
     // Copy all inventory files byte-for-byte
     for (auto &fp : snapshot.inventory) {
       if (cancellation && cancellation->is_cancelled()) {
-        cleanup_staged();
         result.error = "cancelled";
         result.cancelled = true;
         result.outcome = TransferOutcome::Cancelled;
         throw ImportAborted{};
       }
-      auto src = snapshot.frozen_copy_root / fp.relative_path;
-      auto dst = sourceRetain / fp.relative_path;
+      auto src = snapshot.frozen_copy_root / detail::from_utf8(fp.relative_path);
+      auto dst = sourceRetain / detail::from_utf8(fp.relative_path);
       std::error_code ec2;
       std::filesystem::create_directories(dst.parent_path(), ec2);
       if (ec2) {
-        cleanup_staged();
         result.error = ec2.message();
         result.outcome = TransferOutcome::IoFailed;
         throw ImportAborted{};
@@ -2275,7 +2237,6 @@ private:
       totalBytes += fp.size;
       if (progress)
         if (!progress("copy", 0, 0)) {
-          cleanup_staged();
           result.error = "cancelled";
           result.cancelled = true;
           result.outcome = TransferOutcome::Cancelled;
@@ -2288,46 +2249,33 @@ private:
   void write_report() {
     // Write mapping report
     {
-      QJsonObject report;
-      report["import_id"] = QString::fromStdString(importId);
+      Object report;
+      report["import_id"] = importId;
       report["spec_version"] = "0.3.0";
       report["profile"] = "todobench-import";
-      report["source_root"] =
-          QString::fromStdString(portable(snapshot.source_root));
-      report["snapshot_hash"] =
-          QString::fromStdString(preview.snapshot_inventory_hash_hex);
+      report["source_root"] = detail::path_utf8(snapshot.source_root);
+      report["snapshot_hash"] = preview.snapshot_inventory_hash_hex;
       report["selected_records"] = static_cast<int>(preview.records.size());
-      QJsonArray recs;
-      for (auto &r : preview.records) {
-        QJsonObject o;
-        o["source_path"] = QString::fromStdString(r.source_path);
-        o["native_id"] = QString::fromStdString(r.native_id);
-        o["native_title"] = QString::fromStdString(r.native_title);
-        o["native_status"] = QString::fromStdString(r.native_status_native);
-        o["native_priority"] = QString::fromStdString(r.native_priority_native);
-        QJsonArray st;
-        for (auto &s : r.source_types)
-          st.append(QString::fromStdString(s));
-        o["source_types"] = st;
-        o["dest_rel"] =
-            QString::fromStdString(sourcePathToDestRel[r.source_path]);
-        recs.append(o);
+      Array recs;
+      for (const auto &r : preview.records) {
+        recs.emplace_back(Object{
+            {"source_path", r.source_path},
+            {"native_id", r.native_id},
+            {"native_title", r.native_title},
+            {"native_status", r.native_status_native},
+            {"native_priority", r.native_priority_native},
+            {"source_types", Array(r.source_types.begin(), r.source_types.end())},
+            {"dest_rel", sourcePathToDestRel[r.source_path]}});
       }
-      report["records"] = recs;
-      QJsonArray diags;
-      for (auto &d : preview.blocking_errors) {
-        QJsonObject o;
-        o["code"] = QString::fromStdString(d.code);
-        o["message"] = QString::fromStdString(d.message);
-        o["path"] = QString::fromStdString(d.path);
-        diags.append(o);
+      report["records"] = std::move(recs);
+      Array diags;
+      for (const auto &d : preview.blocking_errors) {
+        diags.emplace_back(Object{{"code", d.code}, {"message", d.message}, {"path", d.path}});
       }
-      report["blocking_errors"] = diags;
-      QJsonDocument doc(report);
-      std::string repStr = doc.toJson(QJsonDocument::Indented).toStdString();
+      report["blocking_errors"] = std::move(diags);
+      std::string repStr = JsonValue(std::move(report)).serialize(4) + "\n";
       std::string err;
       if (!write_file_bytes(provenanceRoot / "report.json", repStr, &err)) {
-        cleanup_staged();
         result.error = err;
         result.outcome = TransferOutcome::IoFailed;
         throw ImportAborted{};
@@ -2341,7 +2289,7 @@ private:
     return rel.find("/project.md") != std::string::npos &&
            rel.find("/tasks/") == std::string::npos &&
            !recordNativeIds.contains(nativeId) &&
-           !std::filesystem::exists(staged / rel);
+           !std::filesystem::exists(staged / detail::from_utf8(rel));
   }
 
   void write_synthetic_project(const std::string &nativeId,
@@ -2351,12 +2299,11 @@ private:
     project.display_name = preview.generated_project_names.at(nativeId);
     project.order = 0;
     project.archived = false;
-    project.source_path = portable(staged / rel);
+    project.source_path = detail::path_utf8(staged / detail::from_utf8(rel));
     std::string error;
-    if (write_file_bytes(staged / rel, serialize_project_markdown(project),
+    if (write_file_bytes(staged / detail::from_utf8(rel), serialize_project_markdown(project),
                          &error))
       return;
-    cleanup_staged();
     result.error = error;
     result.outcome = TransferOutcome::IoFailed;
     throw ImportAborted{};
@@ -2380,7 +2327,6 @@ private:
     // helpers For ordering, projects first
     for (auto *pr : projects) {
       if (cancellation && cancellation->is_cancelled()) {
-        cleanup_staged();
         result.error = "cancelled";
         result.cancelled = true;
         result.outcome = TransferOutcome::Cancelled;
@@ -2394,7 +2340,7 @@ private:
       if (relIt == preview.native_id_to_dest_rel.end())
         continue;
       std::string destRel = relIt->second;
-      auto destPath = staged / destRel;
+      auto destPath = staged / detail::from_utf8(destRel);
       // Build ProjectRecord
       ProjectRecord proj;
       proj.id = nid;
@@ -2412,7 +2358,7 @@ private:
       // collisions: never insert foreign property if name can overwrite
       // canonical.
       for (auto it = pr->persisted.begin(); it != pr->persisted.end(); ++it) {
-        std::string k = it.key().toStdString();
+        std::string k = it->first;
         static const std::unordered_set<std::string> canonical{
             "schema_version", "kind",  "id",      "parent_id",
             "display_name",   "order", "archived"};
@@ -2423,22 +2369,20 @@ private:
           continue;
         // Check if key would overwrite canonical: skip if canonical names
         // else add to unknown_fields
-        QJsonValue v = it.value();
+        const auto &v = it->second;
         proj.unknown_fields[k] = json_to_yaml_text(v);
       }
-      proj.source_path = portable(destPath);
+      proj.source_path = detail::path_utf8(destPath);
       // Serialize via existing codec (does not need source_hash)
       std::string content = serialize_project_markdown(proj);
       std::string err;
       if (!write_file_bytes(destPath, content, &err)) {
-        cleanup_staged();
         result.error = err;
         result.outcome = TransferOutcome::IoFailed;
         throw ImportAborted{};
       }
       if (progress)
         if (!progress("convert", 0, 0)) {
-          cleanup_staged();
           result.error = "cancelled";
           result.cancelled = true;
           result.outcome = TransferOutcome::Cancelled;
@@ -2451,7 +2395,6 @@ private:
     for (auto *tr : tasks) {
       (void)task_idx;
       if (cancellation && cancellation->is_cancelled()) {
-        cleanup_staged();
         result.error = "cancelled";
         result.cancelled = true;
         result.outcome = TransferOutcome::Cancelled;
@@ -2465,7 +2408,7 @@ private:
       if (relIt == preview.native_id_to_dest_rel.end())
         continue;
       std::string destRel = relIt->second;
-      auto destPath = staged / destRel;
+      auto destPath = staged / detail::from_utf8(destRel);
       TaskRecord task;
       task.id = nid;
       task.title = tr->native_title;
@@ -2506,28 +2449,25 @@ private:
         task.completed_at = *tr->native_completed_iso;
       else
         task.completed_at = "";
-      task.revision =
-          QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString();
+      task.revision = nuski::core::uuidV4();
       const auto rewritten =
           markdown_result.rewritten_body_by_source.find(tr->source_path);
       task.body = rewritten == markdown_result.rewritten_body_by_source.end()
                       ? tr->body
                       : rewritten->second;
       populate_unknown_task_fields(tr, task);
-      task.source_path = portable(destPath);
+      task.source_path = detail::path_utf8(destPath);
       task.source_hash = ""; // new file
 
       std::string content = serialize_task_markdown(task);
       std::string err;
       if (!write_file_bytes(destPath, content, &err)) {
-        cleanup_staged();
         result.error = err;
         result.outcome = TransferOutcome::IoFailed;
         throw ImportAborted{};
       }
       if (progress)
         if (!progress("convert", task_idx, preview.records.size())) {
-          cleanup_staged();
           result.error = "cancelled";
           result.cancelled = true;
           result.outcome = TransferOutcome::Cancelled;
@@ -2545,12 +2485,10 @@ private:
                               ? "UTC"
                               : preview.inspection.timezone;
       // Validate timezone
-      QTimeZone tz(QByteArray::fromStdString(settings.timezone));
-      if (!tz.isValid())
+      if (!is_valid_iana_timezone(settings.timezone))
         settings.timezone = "UTC";
       std::string err;
       if (!save_settings(staged / "settings.json", settings, err)) {
-        cleanup_staged();
         result.error = err;
         result.outcome = TransferOutcome::IoFailed;
         throw ImportAborted{};
@@ -2576,7 +2514,6 @@ private:
                                       d.message, d.path});
       }
       if (hasBlocking) {
-        cleanup_staged();
         result.error = "native_scan_failed";
         result.outcome = TransferOutcome::ValidationFailed;
         throw ImportAborted{};
@@ -2600,7 +2537,6 @@ private:
       for (const auto &id : expected_project_ids)
         identity_mismatch |= !snap.projects.contains(id);
       if (identity_mismatch) {
-        cleanup_staged();
         result.error = "native_identity_mismatch";
         result.diagnostics.push_back({TransferSeverity::Blocking,
                                       "native_identity_mismatch",
@@ -2620,25 +2556,7 @@ private:
         *err = ec2.message();
       return false;
     }
-    QFile f(filesystem_qstring(p));
-    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-      if (err)
-        *err = f.errorString().toStdString();
-      return false;
-    }
-    qint64 n = f.write(QByteArray::fromStdString(content));
-    if (n != static_cast<qint64>(content.size())) {
-      if (err)
-        *err = "short write";
-      return false;
-    }
-    if (!f.flush()) {
-      if (err)
-        *err = f.errorString().toStdString();
-      return false;
-    }
-    f.close();
-    return true;
+    return nuski::core::AtomicFile::write(p, content, err);
   }
   void create_staging() {
     destAbs = std::filesystem::absolute(destination_workspace);
@@ -2651,7 +2569,7 @@ private:
       result.diagnostics.push_back(
           {TransferSeverity::Error, "destination_exists",
            "destination already exists; will not overwrite",
-           portable(destAbs)});
+           detail::path_utf8(destAbs)});
       result.outcome = TransferOutcome::IoFailed;
       throw ImportAborted{};
     }
@@ -2735,10 +2653,10 @@ private:
       TaskStatus prev = TaskStatus::Todo;
       if (preview.inspection.is_own_profile) {
         // try to preserve from effective previous_open_status if present
-        QJsonValue v = pointer_extract(tr->effective, "/previous_open_status");
-        if (v.isString()) {
+        JsonValue v = pointer_extract(tr->effective, "/previous_open_status");
+        if (v.getIf<std::string>()) {
           TaskStatus ps;
-          if (parse_task_status(v.toString().toStdString(), ps))
+          if (parse_task_status(json::as<std::string>(v), ps))
             prev = ps;
         }
       } else {
@@ -2755,44 +2673,24 @@ private:
     }
   }
   void populate_schedule(const PreviewRecord *tr, TaskRecord &task) {
-    // recurrence/reminders: preserve own profile, otherwise leave default
-    // null/empty
-    if (preview.inspection.is_own_profile) {
-      // copy from effective if present
-      // For own profile fields are valid
-      QJsonValue recV = pointer_extract(tr->effective, "/recurrence");
-      if (!recV.isUndefined() && !recV.isNull()) {
-        // Serialize via yaml dump: use QJsonDocument method then keep as yaml
-        // string
-        if (recV.isObject()) {
-          // Convert to yaml via JSON? The codec's collect for recurrence
-          // expects yaml dump with fields enabled etc. We'll store as JSON
-          // string via yaml conversion: use yaml-cpp emitter? Simpler: store as
-          // JSON compact and let parse handle via YAML::Load which understands
-          // JSON.
-          QJsonDocument d(recV.toObject());
-          task.recurrence_yaml = d.toJson(QJsonDocument::Compact).toStdString();
-        } else if (recV.isString()) {
-          task.recurrence_yaml = recV.toString().toStdString();
-        }
-      } else
-        task.recurrence_yaml = "null";
-      QJsonValue remV = pointer_extract(tr->effective, "/reminders");
-      if (!remV.isUndefined() && remV.isArray()) {
-        QJsonDocument d(remV.toArray());
-        task.reminders_yaml = d.toJson(QJsonDocument::Compact).toStdString();
-      } else
-        task.reminders_yaml = "[]";
-    } else {
-      task.recurrence_yaml = "null";
-      task.reminders_yaml = "[]";
-      // inactive notes already
-    }
+    task.recurrence_yaml = "null";
+    task.reminders_yaml = "[]";
+    if (!preview.inspection.is_own_profile)
+      return;
+    // Compact JSON is valid YAML for the native schedule codec.
+    const auto &recurrence = json::member(tr->effective, "recurrence");
+    if (recurrence.getIf<Object>())
+      task.recurrence_yaml = recurrence.serialize();
+    else if (const auto *text = recurrence.getIf<std::string>())
+      task.recurrence_yaml = *text;
+    const auto &reminders = json::member(tr->effective, "reminders");
+    if (reminders.getIf<Array>())
+      task.reminders_yaml = reminders.serialize();
   }
   void populate_unknown_task_fields(const PreviewRecord *tr, TaskRecord &task) {
     // unknown_fields: filter collisions
     for (auto it2 = tr->persisted.begin(); it2 != tr->persisted.end(); ++it2) {
-      std::string k = it2.key().toStdString();
+      std::string k = it2->first;
       // Never insert foreign property if can overwrite canonical
       static const std::unordered_set<std::string> canonical = {
           "schema_version",
@@ -2818,7 +2716,7 @@ private:
         continue;
       if (k == "source_path" || k == "source_hash")
         continue;
-      QJsonValue v = it2.value();
+      const auto &v = it2->second;
       // Ensure not overwriting after? But canonical check above prevents.
       task.unknown_fields[k] = json_to_yaml_text(v);
     }
@@ -2849,31 +2747,31 @@ private:
     if (!input || !output)
       fail("copy_failed", "unable to open retained source",
            fingerprint.relative_path);
-    QCryptographicHash hash(QCryptographicHash::Sha256);
+    nuski::core::Sha256 hash;
     uint64_t copied = 0;
-    char buffer[1 << 20];
+    std::vector<char> buffer(1 << 20);
     while (input) {
       check_cancelled();
-      input.read(buffer, sizeof(buffer));
+      input.read(buffer.data(), buffer.size());
       const auto count = input.gcount();
       if (count <= 0)
         continue;
-      output.write(buffer, count);
+      output.write(buffer.data(), count);
       if (!output)
         fail("copy_failed", "retained source write failed",
              fingerprint.relative_path);
-      hash.addData(QByteArrayView(buffer, count));
+      hash.update(std::string_view(buffer.data(), static_cast<size_t>(count)));
       copied += static_cast<uint64_t>(count);
     }
     if (!input.eof())
       fail("copy_failed", "retained source read failed",
            fingerprint.relative_path);
-    output.flush();
+    output.close();
     if (!output)
       fail("copy_failed", "retained source flush failed",
            fingerprint.relative_path);
     if (copied != fingerprint.size ||
-        hash.result().toHex().toStdString() != fingerprint.sha256_hex) {
+        hash.finalHex() != fingerprint.sha256_hex) {
       fail("source_changed", "retained source no longer matches its snapshot",
            fingerprint.relative_path);
     }
@@ -2882,7 +2780,7 @@ private:
   uint64_t validate_output_entry(const std::filesystem::directory_entry &entry,
                                  ArchivePathRegistry &paths) {
     const auto relative =
-        entry.path().lexically_relative(staged).generic_string();
+        detail::path_utf8(entry.path().lexically_relative(staged));
     const auto type = entry.symlink_status().type();
     const bool directory = type == std::filesystem::file_type::directory;
     if (!directory && type != std::filesystem::file_type::regular) {

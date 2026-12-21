@@ -1,10 +1,31 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "storage/workspace_creation.h"
-#include <QTemporaryDir>
+#include "storage/directory_names.h"
+#include <nuski/core/crypto.h>
 #include <stdexcept>
 
 namespace todobench {
 namespace {
+class ScopedTempDir {
+public:
+    explicit ScopedTempDir(const std::filesystem::path& parent)
+        : path_(parent / (".todobench-new-" + nuski::core::uuidV4().substr(0, 12))) {
+        if (!std::filesystem::create_directory(native_io_path(path_)))
+            throw std::runtime_error("workspace staging directory already exists");
+    }
+    ScopedTempDir(const ScopedTempDir&) = delete;
+    ScopedTempDir& operator=(const ScopedTempDir&) = delete;
+    ~ScopedTempDir() {
+        std::error_code ignored;
+        if (!path_.empty()) std::filesystem::remove_all(path_, ignored);
+    }
+    const std::filesystem::path& path() const { return path_; }
+    void release() { path_.clear(); }
+
+private:
+    std::filesystem::path path_;
+};
+
 std::filesystem::path workspace_destination(const std::filesystem::path& root) {
     auto destination = std::filesystem::absolute(root);
     // A trailing separator or "/." makes parent_path() point inside the chosen
@@ -46,12 +67,10 @@ SaveResult create_staged_workspace(const std::filesystem::path& root,
         const auto destination = workspace_destination(root);
         ensure_empty_destination(destination);
         std::filesystem::create_directories(destination.parent_path());
-        QTemporaryDir staging(QString::fromStdString((destination.parent_path() / ".todobench-new-XXXXXX").string()));
-        if (!staging.isValid()) return {SaveStatus::Error, root.string(), staging.errorString().toStdString()};
-        const auto staging_path = std::filesystem::path(staging.path().toStdString());
-        populate(staging_path);
-        publish(staging_path, destination);
-        staging.setAutoRemove(false);
+        ScopedTempDir staging(destination.parent_path());
+        populate(staging.path());
+        publish(staging.path(), destination);
+        staging.release();
         return {SaveStatus::Saved, root.string(), {}};
     } catch (const std::exception& error) {
         return {SaveStatus::Error, root.string(), error.what()};

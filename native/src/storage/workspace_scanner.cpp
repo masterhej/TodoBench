@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "storage/workspace_scanner.h"
 
+#include "storage/directory_names.h"
 #include "storage/front_matter_codec.h"
 #include "storage/workspace_store.h"
 
 #include <fstream>
 #include <set>
 #include <map>
-#include <QString>
 
 namespace todobench {
 namespace {
@@ -19,6 +19,31 @@ std::string read_file(const std::filesystem::path& path) {
 
 bool is_project_directory(const std::filesystem::path& path) {
     return std::filesystem::is_directory(path) && std::filesystem::exists(path / "project.md");
+}
+
+void scan_tasks(const std::filesystem::path& directory, const std::string& project_id, WorkspaceSnapshot& snapshot) {
+    const auto tasks = directory / "tasks";
+    if (!std::filesystem::exists(tasks)) return;
+    for (const auto& task_directory : std::filesystem::directory_iterator(tasks)) {
+        const auto task_path = task_directory.path() / "task.md";
+        if (!std::filesystem::is_directory(task_directory.path()) || !std::filesystem::exists(task_path)) continue;
+        auto task_result = parse_task_markdown(task_path.string(), read_file(task_path));
+        if (std::holds_alternative<CodecError>(task_result)) {
+            snapshot.diagnostics.push_back({Diagnostic::Severity::Error, task_path.string(), std::get<CodecError>(task_result).message});
+            continue;
+        }
+        auto task = std::get<TaskRecord>(std::move(task_result));
+        task.project_id = project_id;
+        if (!is_valid_uuid(task.id)) {
+            snapshot.diagnostics.push_back({Diagnostic::Severity::Error, task_path.string(), "task id is not a UUID"});
+            continue;
+        }
+        if (snapshot.tasks.contains(task.id)) {
+            snapshot.diagnostics.push_back({Diagnostic::Severity::Error, task_path.string(), "duplicate task id"});
+            continue;
+        }
+        snapshot.tasks.emplace(task.id, std::move(task));
+    }
 }
 
 }  // namespace
@@ -62,29 +87,7 @@ void WorkspaceScanner::scan_project_tree(const std::filesystem::path& directory,
     project.parent_id = parent_project_id;
     snapshot.projects.emplace(project_id, std::move(project));
 
-    const auto tasks = directory / "tasks";
-    if (std::filesystem::exists(tasks)) {
-        for (const auto& task_directory : std::filesystem::directory_iterator(tasks)) {
-            const auto task_path = task_directory.path() / "task.md";
-            if (!std::filesystem::is_directory(task_directory.path()) || !std::filesystem::exists(task_path)) continue;
-            auto task_result = parse_task_markdown(task_path.string(), read_file(task_path));
-            if (std::holds_alternative<CodecError>(task_result)) {
-                snapshot.diagnostics.push_back({Diagnostic::Severity::Error, task_path.string(), std::get<CodecError>(task_result).message});
-                continue;
-            }
-            auto task = std::get<TaskRecord>(std::move(task_result));
-            task.project_id = project_id;
-            if (!is_valid_uuid(task.id)) {
-                snapshot.diagnostics.push_back({Diagnostic::Severity::Error, task_path.string(), "task id is not a UUID"});
-                continue;
-            }
-            if (snapshot.tasks.contains(task.id)) {
-                snapshot.diagnostics.push_back({Diagnostic::Severity::Error, task_path.string(), "duplicate task id"});
-                continue;
-            }
-            snapshot.tasks.emplace(task.id, std::move(task));
-        }
-    }
+    scan_tasks(directory, project_id, snapshot);
     const auto child_projects = directory / "projects";
     if (!std::filesystem::exists(child_projects)) return;
     for (const auto& child : std::filesystem::directory_iterator(child_projects)) {
@@ -93,9 +96,6 @@ void WorkspaceScanner::scan_project_tree(const std::filesystem::path& directory,
 }
 
 namespace {
-std::string normalized_path(const std::filesystem::path& path) {
-    return QString::fromStdString(path.lexically_normal().generic_string()).normalized(QString::NormalizationForm_C).toStdString();
-}
 bool native_record_path(const std::filesystem::path& path, const std::filesystem::path& root) {
     auto directory = path.parent_path().parent_path();
     if (path.filename() == "task.md") {
@@ -138,25 +138,25 @@ void WorkspaceScanner::apply_changes(WorkspaceSnapshot& snapshot, const std::vec
         if (operation.kind == FileOperation::Kind::Move) add_record_paths(paths, operation.destination, operation.after);
     }
     std::set<std::string> keys;
-    for (const auto& path : paths) keys.insert(normalized_path(path));
-    std::erase_if(snapshot.tasks, [&](const auto& item) { return keys.contains(normalized_path(item.second.source_path)); });
-    std::erase_if(snapshot.projects, [&](const auto& item) { return keys.contains(normalized_path(item.second.source_path)); });
-    std::erase_if(snapshot.diagnostics, [&](const auto& diagnostic) { return keys.contains(normalized_path(diagnostic.path)) || diagnostic.message.starts_with("parent task") || diagnostic.message == "task hierarchy contains a cycle"; });
+    for (const auto& path : paths) keys.insert(normalized_path_utf8(path));
+    std::erase_if(snapshot.tasks, [&](const auto& item) { return keys.contains(normalized_path_utf8(item.second.source_path)); });
+    std::erase_if(snapshot.projects, [&](const auto& item) { return keys.contains(normalized_path_utf8(item.second.source_path)); });
+    std::erase_if(snapshot.diagnostics, [&](const auto& diagnostic) { return keys.contains(normalized_path_utf8(diagnostic.path)) || diagnostic.message.starts_with("parent task") || diagnostic.message == "task hierarchy contains a cycle"; });
     for (const auto& path : paths) {
         if (!native_record_path(path, snapshot.root_path) || !std::filesystem::is_regular_file(path)) continue;
         if (path.filename() == "project.md") load_changed_project(snapshot, path);
         else load_changed_task(snapshot, path);
     }
     std::map<std::string, std::string> projects;
-    for (const auto& [id, project] : snapshot.projects) projects[normalized_path(std::filesystem::path(project.source_path).parent_path())] = id;
+    for (const auto& [id, project] : snapshot.projects) projects[normalized_path_utf8(std::filesystem::path(project.source_path).parent_path())] = id;
     for (auto& [id, project] : snapshot.projects) {
         (void)id;
         const auto parent = std::filesystem::path(project.source_path).parent_path().parent_path().parent_path();
-        project.parent_id = projects[normalized_path(parent)];
+        project.parent_id = projects[normalized_path_utf8(parent)];
     }
     for (auto& [id, task] : snapshot.tasks) {
         (void)id;
-        task.project_id = projects[normalized_path(std::filesystem::path(task.source_path).parent_path().parent_path().parent_path())];
+        task.project_id = projects[normalized_path_utf8(std::filesystem::path(task.source_path).parent_path().parent_path().parent_path())];
     }
     if (!snapshot.projects.empty()) std::erase_if(snapshot.diagnostics, [](const auto& diagnostic) { return diagnostic.message.starts_with("workspace has no projects"); });
     validate_hierarchy(snapshot);

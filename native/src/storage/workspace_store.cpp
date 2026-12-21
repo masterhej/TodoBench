@@ -9,11 +9,10 @@
 #include "storage/conflict_copy.h"
 #include "storage/tutorial_workspace.h"
 
-#include <QCryptographicHash>
-#include <QSaveFile>
-#include <QUuid>
+#include <nuski/core/fs.h>
+#include <nuski/core/crypto.h>
 
-#include <fstream>
+#include <set>
 
 namespace todobench {
 
@@ -39,7 +38,7 @@ SaveResult create_empty_workspace(const std::filesystem::path& root, const std::
         std::filesystem::create_directories(root / ".todobench" / directory, error);
         if (error) return {SaveStatus::Error, root.string(), error.message()};
     }
-    const auto project_id = QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString();
+    const auto project_id = nuski::core::uuidV4();
     const auto project_directory = allocate_directory(root / "projects", "Inbox", "project");
     std::filesystem::create_directories(project_directory / "tasks", error);
     if (error) return {SaveStatus::Error, project_directory.string(), error.message()};
@@ -47,12 +46,9 @@ SaveResult create_empty_workspace(const std::filesystem::path& root, const std::
     inbox.id = project_id;
     inbox.display_name = "Inbox";
     const auto project_path = project_directory / "project.md";
-    QSaveFile project_file(QString::fromStdString(project_path.string()));
-    if (!project_file.open(QIODevice::WriteOnly)) return {SaveStatus::Error, project_path.string(), project_file.errorString().toStdString()};
-    const auto project_content = serialize_project_markdown(inbox);
-    if (project_file.write(QByteArray::fromStdString(project_content)) != static_cast<qint64>(project_content.size()) || !project_file.commit()) {
-        return {SaveStatus::Error, project_path.string(), project_file.errorString().toStdString()};
-    }
+    std::string message;
+    if (!nuski::core::AtomicFile::write(project_path, serialize_project_markdown(inbox), &message, true))
+        return {SaveStatus::Error, project_path.string(), message};
     Settings settings;
     settings.workspace_name = name;
     std::string settings_error;
@@ -78,7 +74,7 @@ SaveResult WorkspaceStore::create_task(TaskRecord& task) const {
 }
 
 std::string WorkspaceStore::hash_bytes(const std::string& bytes) {
-    return QCryptographicHash::hash(QByteArray::fromStdString(bytes), QCryptographicHash::Sha256).toHex().toStdString();
+    return nuski::core::sha256Hex(bytes);
 }
 
 SaveResult WorkspaceStore::move_task_branch(const std::vector<TaskRecord>& tasks,
@@ -87,12 +83,12 @@ SaveResult WorkspaceStore::move_task_branch(const std::vector<TaskRecord>& tasks
         DirectoryMoves moves;
         SaveResult result{SaveStatus::Saved, destination_tasks.string(), {}};
         std::set<std::string> occupied;
-        for (const auto& entry : transaction.children(destination_tasks)) occupied.insert(directory_key(entry.filename().string()));
+        for (const auto& entry : transaction.children(destination_tasks)) occupied.insert(directory_key(portable_path_utf8(entry.filename())));
         for (const auto& task : tasks) {
             const auto source = std::filesystem::path(task.source_path).parent_path();
             const auto bytes = transaction.read(task.source_path);
             if (hash_bytes(bytes) != task.source_hash) return SaveResult{SaveStatus::Conflict, task.source_path, "task changed before move"};
-            auto destination = destination_tasks / allocate_directory_name(task.title, "task", occupied);
+            auto destination = destination_tasks / path_from_utf8(allocate_directory_name(task.title, "task", occupied));
             moves.emplace_back(source, destination);
             result.moved_paths.emplace_back(task.source_path, (destination / "task.md").string());
         }

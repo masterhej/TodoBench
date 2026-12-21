@@ -6,7 +6,7 @@
 #include "domain/keyboard_bindings.h"
 
 #include <filesystem>
-#include <QJsonObject>
+#include <nuski/core/json.h>
 #include <string>
 #include <variant>
 #include <unordered_map>
@@ -38,8 +38,8 @@ struct OpenViewTab {
 };
 
 struct Settings {
-    mutable QJsonObject original_json;
-    mutable QJsonObject recognized_json;
+    mutable nuski::core::JsonValue::Object original_json;
+    mutable nuski::core::JsonValue::Object recognized_json;
     mutable std::string source_hash;
     int schema_version{1};
     std::string workspace_name;

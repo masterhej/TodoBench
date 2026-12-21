@@ -13,27 +13,25 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Alex9001/TodoBench/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Alex9001/TodoBench/ci.yml?branch=main&amp;label=build" alt="Build status"></a>
-  <a href="https://github.com/Alex9001/TodoBench/releases/latest"><img src="https://img.shields.io/github/v/release/Alex9001/TodoBench?color=3d6ea8" alt="Latest release"></a>
-  <a href="https://github.com/Alex9001/TodoBench/releases"><img src="https://img.shields.io/github/downloads/Alex9001/TodoBench/total?color=3d6ea8" alt="Release downloads"></a>
-  <a href="https://deepwiki.com/Alex9001/TodoBench"><img src="https://deepwiki.com/badge.svg" alt="Ask DeepWiki"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--or--later-53657b" alt="GPL-3.0-or-later license"></a>
+  <a href="https://github.com/masterhej/TodoBench/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/masterhej/TodoBench/ci.yml?branch=main&amp;label=build" alt="Build status"></a>
+  <a href="https://github.com/masterhej/TodoBench/releases/latest"><img src="https://img.shields.io/github/v/release/masterhej/TodoBench?color=3d6ea8" alt="Latest release"></a>
+  <a href="https://github.com/masterhej/TodoBench/releases"><img src="https://img.shields.io/github/downloads/masterhej/TodoBench/total?color=3d6ea8" alt="Release downloads"></a>
+  <a href="https://deepwiki.com/masterhej/TodoBench"><img src="https://deepwiki.com/badge.svg" alt="Ask DeepWiki"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-53657b" alt="GPL-3.0 license"></a>
   <a href="#download"><img src="https://img.shields.io/badge/Linux%20%C2%B7%20Windows%20%C2%B7%20macOS-25354a" alt="Available for Linux, Windows, and macOS"></a>
 </p>
 
 <p align="center">
-  <a href="https://alex9001.github.io/TodoBench/">Website</a> ·
+  <a href="https://masterhej.github.io/TodoBench/">Website</a> ·
   <a href="#download">Download</a> ·
   <a href="#quick-start">Quick start</a> ·
   <a href="docs/workspace-format-v1.md">Workspace format</a> ·
-  <a href="https://github.com/Alex9001/TodoBench/issues">Issues</a>
+  <a href="https://github.com/masterhej/TodoBench/issues">Issues</a>
 </p>
 
 ![TodoBench showing the Team project sample, nested tasks, priorities, due dates, and Markdown notes](site/assets/screenshots/team.png)
 
 <p align="center"><sub>The actual desktop app, showing the included Team project sample. Sample people and projects are fictional.</sub></p>
-
-[Watch the 14-second TodoBench video](https://github.com/Alex9001/TodoBench/raw/refs/heads/main/docs/media/TodoBench-Widescreen-Promo-14s-1080p.mp4) · Complete native interface with fictional sample data, 1080p with music. [Video and music provenance](docs/media/todobench-promo.md).
 
 ## Keep the task and its context together
 
@@ -51,18 +49,18 @@ TodoBench keeps your project tabs and task list beside the details of the select
 
 ## Download
 
-**[TodoBench v0.1.5](https://github.com/Alex9001/TodoBench/releases/tag/v0.1.5)** is available for all four targets below. Runtime libraries are bundled; you do not need a separate Qt installation.
+**[TodoBench v0.2.0](https://github.com/masterhej/TodoBench/releases/tag/v0.2.0)** is available for all four targets below. The UI toolkit (**Nuski**) is statically linked; no separate GUI runtime installation is required.
 
 | Platform | Install | Portable |
 | --- | --- | --- |
-| Linux x86_64 | [AppImage](https://github.com/Alex9001/TodoBench/releases/download/v0.1.5/TodoBench-0.1.5-x86_64.AppImage) | [Bundled tar.gz](https://github.com/Alex9001/TodoBench/releases/download/v0.1.5/TodoBench-0.1.5-linux-x86_64.tar.gz) |
-| Windows x64 | [Per-user installer](https://github.com/Alex9001/TodoBench/releases/download/v0.1.5/TodoBench-0.1.5-windows-x64-setup.exe) | [ZIP](https://github.com/Alex9001/TodoBench/releases/download/v0.1.5/TodoBench-0.1.5-windows-x64.zip) |
-| macOS Apple Silicon | [DMG](https://github.com/Alex9001/TodoBench/releases/download/v0.1.5/TodoBench-0.1.5-macos-arm64.dmg) | [Application ZIP](https://github.com/Alex9001/TodoBench/releases/download/v0.1.5/TodoBench-0.1.5-macos-arm64.zip) |
-| macOS Intel | [DMG](https://github.com/Alex9001/TodoBench/releases/download/v0.1.5/TodoBench-0.1.5-macos-x86_64.dmg) | [Application ZIP](https://github.com/Alex9001/TodoBench/releases/download/v0.1.5/TodoBench-0.1.5-macos-x86_64.zip) |
+| Linux x86_64 | [AppImage](https://github.com/masterhej/TodoBench/releases/download/v0.2.0/TodoBench-0.2.0-x86_64.AppImage) | [Bundled tar.gz](https://github.com/masterhej/TodoBench/releases/download/v0.2.0/TodoBench-0.2.0-linux-x86_64.tar.gz) |
+| Windows x64 | [Per-user installer](https://github.com/masterhej/TodoBench/releases/download/v0.2.0/TodoBench-0.2.0-windows-x64-setup.exe) | [ZIP](https://github.com/masterhej/TodoBench/releases/download/v0.2.0/TodoBench-0.2.0-windows-x64.zip) |
+| macOS Apple Silicon | [DMG](https://github.com/masterhej/TodoBench/releases/download/v0.2.0/TodoBench-0.2.0-macos-arm64.dmg) | [Application ZIP](https://github.com/masterhej/TodoBench/releases/download/v0.2.0/TodoBench-0.2.0-macos-arm64.zip) |
+| macOS Intel | [DMG](https://github.com/masterhej/TodoBench/releases/download/v0.2.0/TodoBench-0.2.0-macos-x86_64.dmg) | [Application ZIP](https://github.com/masterhej/TodoBench/releases/download/v0.2.0/TodoBench-0.2.0-macos-x86_64.zip) |
 
 Linux packages target Ubuntu 22.04 or compatible newer systems. Make the AppImage executable before opening it; without FUSE, use `APPIMAGE_EXTRACT_AND_RUN=1`. Windows packages have no publisher certificate. macOS apps are ad-hoc signed, without notarization. See the [installation guide](docs/packaging.md#packages-and-unsigned-installation) for first-launch steps.
 
-The release includes [SHA-256 checksums](https://github.com/Alex9001/TodoBench/releases/download/v0.1.5/zz-TodoBench-0.1.5-SHA256SUMS.txt) and [corresponding source and build information](https://github.com/Alex9001/TodoBench/releases/download/v0.1.5/zz-TodoBench-0.1.5-source-and-build-info.zip). [All releases →](https://github.com/Alex9001/TodoBench/releases)
+The release includes [SHA-256 checksums](https://github.com/masterhej/TodoBench/releases/download/v0.2.0/zz-TodoBench-0.2.0-SHA256SUMS.txt) and [corresponding source and build information](https://github.com/masterhej/TodoBench/releases/download/v0.2.0/zz-TodoBench-0.2.0-source-and-build-info.zip). [All releases →](https://github.com/masterhej/TodoBench/releases)
 
 ## Quick start
 
@@ -109,7 +107,7 @@ TodoBench works locally without a hosted account. Automatic synchronization and 
 
 ## An appearance that suits your desk
 
-Choose **View → Appearance** for System, Light, Dark, Midnight, Blue, Green, Brown, Amber, Purple, Rose, or Paper. Each preset can keep its own custom colors. Light has a white editor; named presets use consistent Qt Fusion controls.
+Choose **View → Appearance** for System, Light, Dark, Midnight, Blue, Green, Brown, Amber, Purple, Rose, or Paper. Each preset can keep its own custom colors. Light has a white editor; named presets use consistent Nuski theme tokens across every view and dialog.
 
 <table>
   <tr><th width="50%">Dark</th><th width="50%">Brown</th></tr>
@@ -119,11 +117,11 @@ Choose **View → Appearance** for System, Light, Dark, Midnight, Blue, Green, B
   </tr>
 </table>
 
-[Preview themes on the website →](https://alex9001.github.io/TodoBench/#appearance)
+[Preview themes on the website →](https://masterhej.github.io/TodoBench/#appearance)
 
 ## Build from source
 
-TodoBench uses **C++20, Qt 6.8+** (release SDK: 6.8.3), CMake 3.24+, Ninja, yaml-cpp, libarchive, and Rust 1.94 for the statically linked mdbase bridge. Qt is supplied separately from the vcpkg manifest. Python 3.10+, Node 22 for the development-only mdbase oracle, the development requirements, and standalone 7-Zip are needed for full validation. Packaged TodoBench does not require Rust or Node at runtime.
+TodoBench uses **C++20**, **[Nuski](https://github.com/cyberfracture/nuski)**, CMake 3.24+, Ninja, yaml-cpp, libarchive, and Rust 1.94 for the statically linked mdbase bridge. CMake resolves Nuski via `-DTODOBENCH_NUSKI_DIR`, an installed `Nuski` CMake package on `CMAKE_PREFIX_PATH`, or `FetchContent`. Python 3.10+, Node 22 for the development-only mdbase oracle, the development requirements, and standalone 7-Zip are needed for full validation. Packaged TodoBench does not require Rust or Node at runtime.
 
 ```bash
 python -m pip install -r requirements-dev.txt
@@ -133,7 +131,7 @@ ctest --preset dev --output-on-failure
 python scripts/check-quality.py --build-dir build/dev
 ```
 
-Provide your Qt and dependency paths as described in the [build guide](docs/packaging.md#build-from-source). Windows uses MSVC and the pinned vcpkg baseline. Start the development build with `./build/dev/TodoBench`, optionally followed by a workspace path. The `asan` and `release` presets are also available.
+Provide your Nuski and dependency paths as described in the [build guide](docs/packaging.md#build-from-source). Windows uses MSVC and the pinned vcpkg baseline. Start the development build with `./build/dev/TodoBench`, optionally followed by a workspace path. The `asan` and `release` presets are also available.
 
 CI runs the native suite across Linux, Windows, Intel macOS, and Apple Silicon macOS, plus Linux sanitizers, complexity checks, and workflow lint. Release gates verify packaged startup, dependencies, workspace round trips, and downloaded checksums before publication.
 
@@ -149,10 +147,10 @@ CI runs the native suite across Linux, Windows, Intel macOS, and Apple Silicon m
 | [Contributing](CONTRIBUTING.md) | Bug reports, changes, and validation |
 | [Website maintenance](docs/website.md) | Static site build, screenshots, and GitHub Pages deployment |
 
-Found a problem or have an idea? [Open an issue](https://github.com/Alex9001/TodoBench/issues). Please include your platform, TodoBench version, and steps to reproduce a bug.
+Found a problem or have an idea? [Open an issue](https://github.com/masterhej/TodoBench/issues). Please include your platform, TodoBench version, and steps to reproduce a bug.
 
 ## License
 
-Copyright © 2026 Aleksandr Oreshkin. Free software under **GPL-3.0-or-later**. You may redistribute and modify it under version 3 of the GNU General Public License, or any later version. It comes without any warranty.
+Copyright © 2026 Aleksandr Oreshkin. TodoBench source code is free software under **GPL-3.0-or-later**; combined binary distributions including Nuski (`GPL-3.0-only`) are distributed under **GPL-3.0-only**. It comes without any warranty.
 
-See [LICENSE](LICENSE) and [third-party notices](packaging/THIRD_PARTY_NOTICES.md), including Qt and the bundled Lucide icons. Corresponding source and build instructions accompany release binaries.
+See [LICENSE](LICENSE) and [third-party notices](packaging/THIRD_PARTY_NOTICES.md), including Nuski (`GPL-3.0-only`), Unicode-3.0 data notices, and the bundled Lucide icons. Corresponding source and build instructions accompany release binaries.

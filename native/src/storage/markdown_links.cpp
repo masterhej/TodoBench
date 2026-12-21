@@ -1,13 +1,21 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "storage/markdown_links.h"
 #include "storage/command_transaction.h"
-#include <QUrl>
+#include "storage/directory_names.h"
+
+#include <nuski/core/url.h>
+#include <nuski/core/unicode_norm.h>
+
 #include <algorithm>
 #include <cctype>
+#include <optional>
+#include <ranges>
 #include <stdexcept>
+#include <string_view>
 
 namespace todobench {
 namespace {
+using nuski::core::Url;
 size_t run(const std::string& text, size_t start, char character) {
     auto end = start;
     while (end < text.size() && text[end] == character) ++end;
@@ -28,9 +36,12 @@ bool code_line(const std::string& text, size_t line, size_t end, FenceState& fen
     const auto marker = start < end ? text[start] : '\0';
     const auto length = (marker == '`' || marker == '~') ? run(text, start, marker) : 0;
     const bool fenced = fence.marker != 0;
-    if (fence.marker && marker == fence.marker && length >= fence.length && spaces(text, start + length) >= end) fence.marker = 0;
-    else if (!fence.marker && start - line <= 3 && length >= 3) { fence.marker = marker; fence.length = length; }
-    return fenced || fence.marker || start - line >= 4 || (line < end && text[line] == '\t');
+    if (fenced) {
+        if (marker == fence.marker && length >= fence.length && spaces(text, start + length) >= end) fence.marker = 0;
+        return true;
+    }
+    if (start - line <= 3 && length >= 3) fence = {marker, length};
+    return fence.marker || start - line >= 4 || (line < end && text[line] == '\t');
 }
 void mask_inline_code(const std::string& text, std::vector<bool>& mask) {
     for (size_t i = 0; i < text.size(); ++i) {
@@ -139,49 +150,102 @@ bool within(const std::filesystem::path& path, const std::filesystem::path& root
     const auto relative = path.lexically_relative(root);
     return !relative.empty() && *relative.begin() != "..";
 }
+
+bool valid_path_text(std::string_view text) {
+    return text.find('\0') == std::string_view::npos && nuski::core::isValidUtf8(text);
+}
+
+// Markdown destinations can mix literal percent signs with existing URI escapes.
+std::string escape_link_bytes(std::string_view text) {
+    std::string encoded;
+    encoded.reserve(text.size());
+    for (size_t i = 0; i < text.size(); ++i) {
+        const auto byte = static_cast<unsigned char>(text[i]);
+        const bool literal_percent = byte == '%' &&
+            (i + 2 >= text.size() || !std::isxdigit(static_cast<unsigned char>(text[i + 1])) ||
+             !std::isxdigit(static_cast<unsigned char>(text[i + 2])));
+        if (byte == ' ' || byte >= 0x80 || literal_percent) encoded += Url::percentEncode(text.substr(i, 1));
+        else encoded += text[i];
+    }
+    return encoded;
+}
+
 std::string unescape_path(std::string text) {
     for (size_t i = 0; i + 1 < text.size(); ++i)
         if (text[i] == '\\' && std::ispunct(static_cast<unsigned char>(text[i + 1]))) text.erase(i, 1);
-    return QUrl::fromPercentEncoding(QByteArray::fromStdString(text)).toStdString();
+    if (text.find('%') == std::string::npos) return text;
+    return Url::percentDecode(escape_link_bytes(text)).value_or(text);
 }
-bool local_target(const std::string& path, bool wiki) {
-    if (path.empty() || path.starts_with("//")) return false;
-    const bool absolute = std::filesystem::path(path).is_absolute();
-    if (path.find(':') != std::string::npos && !absolute && !QUrl(QString::fromStdString(path)).isLocalFile()) return false;
-    return !wiki || path.find('/') != std::string::npos || path.find('.') != std::string::npos;
+
+std::optional<std::filesystem::path> file_uri_path(std::string_view text) {
+    const auto encoded = escape_link_bytes(text);
+    const auto decoded = Url::percentDecode(encoded);
+    if (!decoded || !valid_path_text(*decoded)) return std::nullopt;
+    const auto url = Url::parse(encoded);
+    return url ? url->toLocalPath() : std::nullopt;
 }
-std::string encode_relocated_path(const std::string& relative, const std::string& original) {
-    const auto old_parts = QString::fromStdString(original).split('/');
-    auto parts = QString::fromStdString(relative).split('/');
-    for (auto& part : parts) {
-        const auto found = std::find_if(old_parts.begin(), old_parts.end(), [&](const auto& old) { return unescape_path(old.toStdString()) == part.toStdString(); });
-        part = found != old_parts.end() ? *found : QString::fromLatin1(QUrl::toPercentEncoding(part, "-._~"));
+
+struct LocalTarget {
+    std::filesystem::path path;
+    bool file_uri;
+};
+
+std::optional<LocalTarget> local_target(const std::string& text, bool wiki) {
+    if (text.empty() || text.starts_with("//")) return std::nullopt;
+    if (wiki && text.find_first_of("/.") == std::string::npos) return std::nullopt;
+    if (!valid_path_text(text)) return std::nullopt;
+    if (text.find(':') != std::string::npos) {
+        if (const auto path = file_uri_path(text)) return LocalTarget{*path, true};
+        if (!path_from_utf8(text).is_absolute()) return std::nullopt;
     }
-    return parts.join('/').toStdString();
+    const auto decoded = unescape_path(text);
+    if (!valid_path_text(decoded)) return std::nullopt;
+    return LocalTarget{path_from_utf8(decoded), false};
 }
+
+std::string encode_relocated_path(const std::string& relative, const std::string& original) {
+    std::vector<std::pair<std::string, std::string>> spellings;
+    for (const auto part : original | std::views::split('/')) {
+        const std::string encoded(part.begin(), part.end());
+        spellings.emplace_back(unescape_path(encoded), encoded);
+    }
+    std::string result;
+    bool first = true;
+    for (const auto part : relative | std::views::split('/')) {
+        if (!first) result += '/';
+        first = false;
+        const std::string name(part.begin(), part.end());
+        const auto found = std::find_if(spellings.begin(), spellings.end(),
+                                        [&](const auto& old) { return old.first == name; });
+        result += found != spellings.end() ? found->second : Url::percentEncode(name, "-._~");
+    }
+    return result;
+}
+
 std::string relocated_destination(const std::string& original, const std::filesystem::path& source,
-                                   const std::filesystem::path& target, bool wiki) {
-    if (QUrl(QString::fromStdString(original)).isLocalFile())
-        return QUrl::fromLocalFile(QString::fromStdString(target.string())).toEncoded().toStdString();
-    auto relative = target.lexically_relative(source.parent_path()).generic_string();
-    if (std::filesystem::path(original).is_absolute()) relative = target.generic_string();
+                                   const std::filesystem::path& target, bool wiki, const LocalTarget& local) {
+    if (local.file_uri) {
+        const auto url = Url::fromLocalPath(target);
+        return url ? url->toString() : original;
+    }
+    const auto relative = portable_path_utf8(local.path.is_absolute() ? target : target.lexically_relative(source.parent_path()));
     if (relative == unescape_path(original)) return original;
     if (wiki && original.find('%') == std::string::npos) return relative;
     return encode_relocated_path(relative, original);
 }
+
 std::string relocate_link(const std::string& target, bool wiki, const std::filesystem::path& source,
                           const std::filesystem::path& root, const DirectoryMoves& moves, bool source_moves) {
     const auto cut = target.find_first_of("#?");
     const auto path_text = target.substr(0, cut);
-    if (!local_target(path_text, wiki)) return target;
-    const auto url = QUrl(QString::fromStdString(path_text));
-    const auto decoded = url.isLocalFile() ? url.toLocalFile().toStdString() : unescape_path(path_text);
-    const auto path = (source.parent_path() / std::filesystem::path(decoded)).lexically_normal();
+    const auto local = local_target(path_text, wiki);
+    if (!local) return target;
+    const auto path = (source.parent_path() / local->path).lexically_normal();
     if (!within(path, root) || !within(std::filesystem::weakly_canonical(path), std::filesystem::weakly_canonical(root))) return target;
     const auto new_source = source_moves ? moved_path(source, moves) : source;
     const auto new_target = moved_path(path, moves);
-    if (new_target == path && (new_source == source || url.isLocalFile())) return target;
-    return relocated_destination(path_text, new_source, new_target, wiki)
+    if (new_target == path && (new_source == source || local->file_uri)) return target;
+    return relocated_destination(path_text, new_source, new_target, wiki, *local)
         + (cut == std::string::npos ? "" : target.substr(cut));
 }
 } // namespace

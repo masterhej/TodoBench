@@ -7,9 +7,10 @@
 #include "storage/settings_codec.h"
 #include "storage/workspace_scanner.h"
 
-#include <QDateTime>
-#include <QTimeZone>
-#include <QUuid>
+#include "domain/time_types.h"
+#include "domain/timezone.h"
+
+#include <nuski/core/crypto.h>
 
 #include <stdexcept>
 
@@ -17,7 +18,7 @@ namespace todobench {
 namespace {
 
 std::string new_id() {
-    return QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString();
+    return nuski::core::uuidV4();
 }
 
 void require_saved(const SaveResult& result) {
@@ -46,7 +47,7 @@ TaskRecord lesson(const ProjectRecord& project, int number, const std::string& t
     task.order = number * 1024;
     task.due_yaml = "null";
     task.recurrence_yaml = "null";
-    task.created_at = QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs).toStdString();
+    task.created_at = InstantMs::now_utc().format_iso_utc_ms();
     task.updated_at = task.created_at;
     task.revision = new_id();
     task.source_path = (allocate_directory(std::filesystem::path(project.source_path).parent_path() / "tasks", task.title, "task") / "task.md").string();
@@ -178,7 +179,7 @@ is running, including in the tray where supported. Explicit **File > Quit** stop
 
 Use **Task > Complete and stop repeating** when you no longer want this example to repeat.
 )md", "schedule");
-    task.due_yaml = QDate::currentDate().addDays(7).toString(Qt::ISODate).toStdString();
+    task.due_yaml = CivilDate::current_local_date().add_days(7).format_iso_date();
     task.recurrence_yaml = "enabled: true\nmode: fixed_calendar\ninterval: 1\nunit: weeks\nreset_checklist: true\n";
     require_saved(store.create_task(task));
 }
@@ -210,7 +211,7 @@ You can also archive the workspace directory with 7-Zip yourself.
 void add_examples(const WorkspaceStore& store, const ProjectRecord& project) {
     auto task = lesson(project, 20, "Launch: resolve the overdue blocker", "An intentionally overdue, urgent example. Notice its automatic formatting.\nChange the due date or priority to see the appearance change.\n", "example");
     task.priority = Priority::Urgent;
-    task.due_yaml = QDate::currentDate().addDays(-1).toString(Qt::ISODate).toStdString();
+    task.due_yaml = CivilDate::current_local_date().add_days(-1).format_iso_date();
     require_saved(store.create_task(task));
     task = lesson(project, 21, "Launch: waiting for feedback", "Waiting is a separate state. Try `status:waiting` in All Tasks, or open the Tutorial: waiting saved view.\n", "example");
     task.status = TaskStatus::Waiting;
@@ -239,7 +240,8 @@ void populate(const std::filesystem::path& root, const std::string& name) {
     add_examples(store, example);
     auto settings = std::get<Settings>(load_settings(root / "settings.json"));
     settings.workspace_name = name;
-    settings.timezone = QTimeZone::systemTimeZoneId().toStdString();
+    const auto zone = system_iana_timezone_id();
+    settings.timezone = is_valid_iana_timezone(zone) ? zone : "UTC";
     settings.formatting_rules = default_formatting_rules();
     settings.tag_colors = {{"learn", "#bbdefb"}, {"notes", "#d1c4e9"}, {"example", "#ffe0b2"},
                            {"schedule", "#c8e6c9"}, {"files", "#b2ebf2"}};
