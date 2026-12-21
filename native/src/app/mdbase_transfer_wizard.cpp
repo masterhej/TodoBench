@@ -713,16 +713,18 @@ void value_controls(ui::Widget& box, ImportMapping& mapping, const Values& value
     if (values.statuses.empty() && values.priorities.empty()) {
         label(box, "Map a status or priority field, then refresh to see its values.");
     }
-    for (const auto& [text, value] : values.statuses) {
-        combo(box, "Status " + text,
+    for (const auto& entry : values.statuses) {
+        const auto& value = entry.second;
+        combo(box, "Status " + entry.first,
               {{"Choose a status", ""}, {"To do", "todo"}, {"In progress", "in_progress"},
                {"Waiting", "waiting"}, {"Done", "done"}, {"Cancelled", "cancelled"}},
               mapping.status_map.lookup(value).value_or(""), [&mapping, value](const auto& native) {
                   map_value(mapping.status_map, value, native);
               });
     }
-    for (const auto& [text, value] : values.priorities) {
-        combo(box, "Priority " + text,
+    for (const auto& entry : values.priorities) {
+        const auto& value = entry.second;
+        combo(box, "Priority " + entry.first,
               {{"Choose a priority", ""}, {"None", "none"}, {"Low", "low"}, {"Normal", "normal"},
                {"High", "high"}, {"Urgent", "urgent"}},
               mapping.priority_map.lookup(value).value_or(""), [&mapping, value](const auto& native) {

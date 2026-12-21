@@ -19,6 +19,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
+#include <optional>
 #include <stdexcept>
 #include <utility>
 
@@ -99,19 +100,44 @@ bool report(const Options& o, std::string state, std::int64_t pid, bool ready) {
     return false;
 }
 
-gfx::FontFace load_font(const std::vector<gfx::SystemFont>& fonts) {
+std::optional<gfx::FontFace> load_fast_monospace() {
+#ifdef _WIN32
+    const fs::path root = fs::path(env("WINDIR").empty() ? "C:\\Windows" : env("WINDIR")) / "Fonts";
+    const std::array candidates{root / "consola.ttf", root / "cour.ttf"};
+#elif defined(__APPLE__)
+    const std::array candidates{fs::path("/System/Library/Fonts/Menlo.ttc"),
+                                fs::path("/System/Library/Fonts/SFNSMono.ttf"),
+                                fs::path("/System/Library/Fonts/Monaco.ttf")};
+#else
+    const std::array candidates{fs::path("/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"),
+                                fs::path("/usr/share/fonts/TTF/DejaVuSansMono.ttf"),
+                                fs::path("/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf"),
+                                fs::path("/usr/share/fonts/truetype/ubuntu/UbuntuMono-R.ttf"),
+                                fs::path("/usr/share/fonts/noto/NotoSansMono-Regular.ttf")};
+#endif
+    for (const auto& path : candidates) {
+        if (auto face = gfx::FontFace::loadFile(path, 0)) return face;
+    }
+    return std::nullopt;
+}
+
+gfx::FontFace load_font() {
     if (auto f = gfx::defaultSystemFont()) {
         if (auto face = gfx::FontFace::loadFile(f->path, f->face_index)) return *face;
     }
-    for (const auto& f : fonts) {
+    for (const auto& f : gfx::discoverSystemFonts()) {
         if (auto face = gfx::FontFace::loadFile(f.path, f.face_index)) return *face;
     }
     throw std::runtime_error("No usable system font found for TodoBench");
 }
 
-void configure_fonts(ui::UiContext& ctx, const std::vector<gfx::SystemFont>& fonts) {
+void configure_fonts(ui::UiContext& ctx) {
     ctx.glyphs.fonts.enableSystemFallbacks();
-    for (const auto& f : fonts) {
+    if (auto mono = load_fast_monospace()) {
+        ctx.setMonospaceFont(*mono);
+        return;
+    }
+    for (const auto& f : gfx::discoverSystemFonts()) {
         const auto& family = f.names.family;
         if (family.find("Mono") == family.npos && family.find("Courier") == family.npos &&
             family.find("Consolas") == family.npos && family.find("Menlo") == family.npos)
@@ -241,9 +267,8 @@ void restore_size(window::WindowConfig& config, const Options& options) {
 }
 
 int run_primary(EventLoop& loop, InstanceGuard& guard, const Options& options) {
-    const auto fonts = gfx::discoverSystemFonts();
-    ui::UiContext ctx(load_font(fonts), themeTokens(), &loop);
-    configure_fonts(ctx, fonts);
+    ui::UiContext ctx(load_font(), themeTokens(), &loop);
+    configure_fonts(ctx);
     window::WindowConfig config;
     config.title = "TodoBench";
     config.appId = "com.todobench.TodoBench";

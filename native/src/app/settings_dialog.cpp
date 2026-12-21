@@ -601,8 +601,8 @@ public:
 
     std::vector<std::pair<std::string, std::string>> sorted_project_icons() const {
         std::vector<std::pair<std::string, std::string>> values(working.project_icons.begin(), working.project_icons.end());
-        for (const auto& [id, name] : project_names) {
-            (void)name;
+        for (const auto& entry : project_names) {
+            const auto& id = entry.first;
             const auto present = std::any_of(values.begin(), values.end(), [&](const auto& value) {
                 return value.first == id;
             });

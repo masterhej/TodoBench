@@ -5,18 +5,17 @@
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
-#include <source_location>
 
 namespace {
 
 using namespace todobench;
 
-void verify(bool passed, std::source_location where = std::source_location::current()) {
+void verify_at(bool passed, const char* file, int line) {
     if (passed) return;
-    std::fprintf(stderr, "%s:%u: check failed in %s\n", where.file_name(), unsigned(where.line()),
-                 where.function_name());
+    std::fprintf(stderr, "%s:%d: check failed\n", file, line);
     std::abort();
 }
+#define verify(...) verify_at((__VA_ARGS__), __FILE__, __LINE__)
 
 void test_dates() {
     for (const auto text :

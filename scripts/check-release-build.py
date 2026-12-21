@@ -16,8 +16,8 @@ required = {
     'checks / required-gate',
     'package (ubuntu-22.04, linux-x86_64)',
     'package (windows-2025, windows-x64)',
-    'package (macos-15-intel, macos-x86_64)',
-    'package (macos-15, macos-arm64)',
+    'package (macos-26-intel, macos-x86_64)',
+    'package (macos-26, macos-arm64)',
 }
 passed = {job['name'] for job in run['jobs'] if job['conclusion'] == 'success'}
 assert required <= passed, 'Required build jobs did not pass: ' + str(required - passed)

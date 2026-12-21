@@ -158,11 +158,12 @@ void MainWindow::show_conflict() {
     merged.wordWrap = true;
     auto resolution = std::make_shared<std::optional<ConflictResolution>>();
     button(dialog->buttonBar, "cancel", "Cancel", [d = dialog.get()] { d->reject(); });
-    for (auto [name, mode] : std::initializer_list<std::pair<std::string, ConflictResolution>>{
+    for (const auto& choice : std::initializer_list<std::pair<std::string, ConflictResolution>>{
              {"Keep disk", ConflictResolution::UseDisk},
              {"Keep local", ConflictResolution::UseLocal},
              {"Save merged", ConflictResolution::UseMerged}}) {
-        button(dialog->buttonBar, name, name, [resolution, mode, d = dialog.get()] {
+        const auto mode = choice.second;
+        button(dialog->buttonBar, choice.first, choice.first, [resolution, mode, d = dialog.get()] {
             *resolution = mode;
             d->accept();
         });

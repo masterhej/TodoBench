@@ -6,7 +6,6 @@
 #include <algorithm>
 #include <cstdlib>
 #include <iostream>
-#include <source_location>
 #include <string_view>
 
 using namespace todobench;
@@ -17,12 +16,13 @@ using Kind = MdBlockKind;
 using Style = MdStyle;
 using View = std::string_view;
 
-void check(bool condition, std::source_location where = std::source_location::current()) {
+void check_at(bool condition, const char* file, int line) {
     if (!condition) {
-        std::cerr << where.file_name() << ':' << where.line() << " check failed\n";
+        std::cerr << file << ':' << line << " check failed\n";
         std::exit(1);
     }
 }
+#define check(...) check_at((__VA_ARGS__), __FILE__, __LINE__)
 
 View bytes(View text, const auto& part) {
     check(part.srcStart <= part.srcEnd);

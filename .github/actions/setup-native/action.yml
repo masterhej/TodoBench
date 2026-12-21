@@ -29,13 +29,6 @@ runs:
     - if: runner.os == 'macOS'
       shell: bash
       run: |
-        xcode=""
-        for candidate in /Applications/Xcode_26*.app; do
-          [ -d "$candidate" ] && xcode="$candidate"
-        done
-        if [ -n "$xcode" ]; then
-          sudo xcode-select -s "$xcode/Contents/Developer"
-        fi
         xcodebuild -version
         echo "MACOSX_DEPLOYMENT_TARGET=$(sw_vers -productVersion | cut -d. -f1).0" >> "$GITHUB_ENV"
         export HOMEBREW_NO_AUTO_UPDATE=1

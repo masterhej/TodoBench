@@ -514,12 +514,14 @@ void MainWindow::create_layout() {
     detail_ = &details_->emplace<Box>(Direction::Column, 7, 10);
     build_detail(*detail_);
     function_keys_ = &base.emplace<Box>(Direction::Row, 5);
-    for (auto [id, label] :
+    for (const auto& entry :
          std::initializer_list<std::pair<std::string, std::string>>{{"workspace.refresh", "F2 Refresh"},
                                                                     {"task.create", "Shift+F4 New task"},
                                                                     {"task.duplicate", "F5 Duplicate"},
                                                                     {"task.move", "F6 Move"},
                                                                     {"task.trash", "F8 Trash"}}) {
+        const auto& id = entry.first;
+        const auto& label = entry.second;
         auto& key = button(*function_keys_, "function/" + id, label, [this, id] { trigger_action(id); });
         key.flexGrow = 1;
         key.states.enabled = actions_.find(id)->enabled;

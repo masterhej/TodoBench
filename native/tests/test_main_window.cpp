@@ -23,6 +23,7 @@
 #include <nuski/ui/text_controls.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
@@ -53,20 +54,40 @@ const gfx::FontFace& sans_font() {
     return font;
 }
 
+const gfx::FontFace& mono_font() {
+    static const auto font = []() -> gfx::FontFace {
+#ifdef _WIN32
+        const char* windir = std::getenv("WINDIR");
+        const fs::path root = fs::path(windir && *windir ? windir : "C:\\Windows") / "Fonts";
+        const std::array candidates{root / "consola.ttf", root / "cour.ttf"};
+#elif defined(__APPLE__)
+        const std::array candidates{fs::path("/System/Library/Fonts/Menlo.ttc"),
+                                    fs::path("/System/Library/Fonts/SFNSMono.ttf"),
+                                    fs::path("/System/Library/Fonts/Monaco.ttf")};
+#else
+        const std::array candidates{fs::path("/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"),
+                                    fs::path("/usr/share/fonts/TTF/DejaVuSansMono.ttf"),
+                                    fs::path("/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf"),
+                                    fs::path("/usr/share/fonts/noto/NotoSansMono-Regular.ttf")};
+#endif
+        for (const auto& path : candidates) {
+            if (auto face = gfx::FontFace::loadFile(path, 0)) return *face;
+        }
+        for (const auto& f : gfx::discoverSystemFonts()) {
+            const auto& name = f.names.family;
+            if (name.find("Mono") == name.npos && name.find("Courier") == name.npos &&
+                name.find("Consolas") == name.npos && name.find("Menlo") == name.npos)
+                continue;
+            if (auto face = gfx::FontFace::loadFile(f.path, f.face_index)) return *face;
+        }
+        return sans_font();
+    }();
+    return font;
+}
+
 void configure_fonts(ui::UiContext& context) {
     context.glyphs.fonts.enableSystemFallbacks();
-    static const auto fonts = gfx::discoverSystemFonts();
-    for (const auto& f : fonts) {
-        const auto& name = f.names.family;
-        if (name.find("Mono") == name.npos && name.find("Courier") == name.npos &&
-            name.find("Consolas") == name.npos && name.find("Menlo") == name.npos)
-            continue;
-        if (auto face = gfx::FontFace::loadFile(f.path, f.face_index)) {
-            context.setMonospaceFont(*face);
-            return;
-        }
-    }
-    context.setMonospaceFont(sans_font());
+    context.setMonospaceFont(mono_font());
 }
 
 template <typename T> T& control(ui::Widget& root, std::string_view id) {
